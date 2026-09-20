@@ -5,6 +5,7 @@
 ### Q: What throughput should I expect? / Какую производительность ожидать?
 **A:** On RTX 3080 (10GB):  
 **Ответ:** На RTX 3080 (10GB):
+- 12L-768 (~139M, seq 1024, full CE, dropout): ~18,000 tokens/sec, step ≈ 3.7 s / ~18k токенов/сек
 - 28L-wide (~134M, seq 1024, full CE, dropout): ~12,000 tokens/sec, step ≈ 5.3 s for 65,536 tokens (forward 1.5 s + CE 0.05 s + backward 3.7 s + Adam 0.2 s) / ~12k токенов/сек
 - 12L canonical, preset 02-stable: ~26,000 tokens/sec, ~1250 ms per step / ~26k токенов/сек
 - The same 28L-wide with sampled CE ran at ~6,000: the CPU candidate prep and the gather LM head are slower than one full GEMM / sampled CE на той же модели давал ~6k — медленнее полного GEMM

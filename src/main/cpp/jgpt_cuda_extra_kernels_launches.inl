@@ -1898,12 +1898,13 @@ static bool attn_fwd_run_core(
 //  Layout: Q/K/V/O  = [BH, S, Dh]  (BH = batch * numHeads)
 //          LSE      = [BH, S]       log-sum-exp per query row
 //          D        = [BH, S]       dot(dO, O) per query row (bwd scratch)
-//  Tile sizes: Br = Bc = kFaBr.  Head dim: kFaDh (compile-time).
+//  Tile sizes: Br = Bc = kFaBr.  Custom-kernel head dim: kFaDh (compile-time).
+//  cuDNN fused SDPA uses runtime d_head (see flash_attn_fwd_run).
 // ============================================================
 
 // FlashAttention tile sizes (configurable via JGPT_FA_TILE_SIZE env var, default 144)
 // Valid values: 64, 96, 128, 144, 160, 192, 208 (limited by shared memory)
-static constexpr int kFaDh = 16;    // d_head (compile-time fixed)
+static constexpr int kFaDh = 16;    // WMMA/FP32 fallback; cuDNN SDPA uses runtime d_head
 #ifndef JGPT_FA_TILE_SIZE
 #define JGPT_FA_TILE_SIZE 128
 #endif
@@ -2403,13 +2404,21 @@ static void fa_split_batch_heads(int BH, int numHeads, int* batch, int* heads) {
 static bool flash_attn_fwd_run(
         const float* d_q, const float* d_k, const float* d_v,
         float* d_o, float* d_lse,
-        int BH, int S, float scale, int numHeads)
+        int BH, int S, int dHead, float scale, int numHeads)
 {
     int batch = BH;
     int heads = 1;
     fa_split_batch_heads(BH, numHeads, &batch, &heads);
-    if (jgpt_cudnn_sdpa_fwd(d_q, d_k, d_v, d_o, d_lse, batch, heads, S, kFaDh, scale)) {
+    if (jgpt_cudnn_sdpa_fwd(d_q, d_k, d_v, d_o, d_lse, batch, heads, S, dHead, scale)) {
         return true;
+    }
+    if (dHead != kFaDh) {
+        fprintf(
+                stderr,
+                "flash_attn_fwd: no cuDNN kernel for d_head=%d (custom FA is d_head=%d)\n",
+                dHead,
+                kFaDh);
+        return false;
     }
     if (jgpt_device_fp16_gemm_enabled()) {
         return flash_attn_fwd_run_tc(d_q, d_k, d_v, d_o, d_lse, BH, S, scale);
@@ -2448,14 +2457,22 @@ static bool flash_attn_bwd_run(
         const float* d_o, const float* d_do,
         const float* d_lse,
         float* d_dq, float* d_dk, float* d_dv,
-        int BH, int S, float scale, int numHeads)
+        int BH, int S, int dHead, float scale, int numHeads)
 {
     int batch = BH;
     int heads = 1;
     fa_split_batch_heads(BH, numHeads, &batch, &heads);
     if (jgpt_cudnn_sdpa_bwd(
-                d_q, d_k, d_v, d_o, d_do, d_lse, d_dq, d_dk, d_dv, batch, heads, S, kFaDh, scale)) {
+                d_q, d_k, d_v, d_o, d_do, d_lse, d_dq, d_dk, d_dv, batch, heads, S, dHead, scale)) {
         return true;
+    }
+    if (dHead != kFaDh) {
+        fprintf(
+                stderr,
+                "flash_attn_bwd: no cuDNN kernel for d_head=%d (custom FA is d_head=%d)\n",
+                dHead,
+                kFaDh);
+        return false;
     }
     if (jgpt_device_fp16_gemm_enabled()) {
         return flash_attn_bwd_run_fp16(

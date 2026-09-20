@@ -13,6 +13,17 @@ final class TensorOpsGpuFlashAttention {
         return heads;
     }
 
+    static void requireSupportedHeadDim(int dHead) {
+        if (!TensorOpsGPU.flashAttentionKernelSupportsHeadDim(dHead)) {
+            throw new IllegalArgumentException(
+                    "FlashAttention does not support d_head="
+                            + dHead
+                            + " (cuDNN: 8..256 step 8; WMMA-only: "
+                            + TensorOpsGPU.FLASH_ATTENTION_D_HEAD
+                            + ")");
+        }
+    }
+
     static void flashAttentionForwardGpuDeviceResident(
             GpuFloatBuffer dQ,
             GpuFloatBuffer dK,
@@ -25,15 +36,9 @@ final class TensorOpsGpuFlashAttention {
             float scale,
             int numHeads) {
         TensorOpsGPU.requireCuda("TensorOpsGPU.flashAttentionForwardGpuDeviceResident");
-        if (dHead != TensorOpsGPU.FLASH_ATTENTION_D_HEAD) {
-            throw new IllegalArgumentException(
-                    "FlashAttention forward requires d_head="
-                            + TensorOpsGPU.FLASH_ATTENTION_D_HEAD
-                            + ", got "
-                            + dHead);
-        }
+        requireSupportedHeadDim(dHead);
         int heads = requireHeads(bh, numHeads);
-        TensorOpsGPU.flashAttentionForwardGPUDeviceResident(
+        if (!TensorOpsGPU.flashAttentionForwardGPUDeviceResident(
                 dQ.devicePointer(),
                 dK.devicePointer(),
                 dV.devicePointer(),
@@ -43,7 +48,9 @@ final class TensorOpsGpuFlashAttention {
                 s,
                 dHead,
                 scale,
-                heads);
+                heads)) {
+            throw new IllegalStateException("FlashAttention forward failed (d_head=" + dHead + ", BH=" + bh + ", S=" + s + ")");
+        }
     }
 
     static void flashAttentionBackwardGpuDeviceResident(
@@ -62,15 +69,9 @@ final class TensorOpsGpuFlashAttention {
             float scale,
             int numHeads) {
         TensorOpsGPU.requireCuda("TensorOpsGPU.flashAttentionBackwardGpuDeviceResident");
-        if (dHead != TensorOpsGPU.FLASH_ATTENTION_D_HEAD) {
-            throw new IllegalArgumentException(
-                    "FlashAttention backward requires d_head="
-                            + TensorOpsGPU.FLASH_ATTENTION_D_HEAD
-                            + ", got "
-                            + dHead);
-        }
+        requireSupportedHeadDim(dHead);
         int heads = requireHeads(bh, numHeads);
-        TensorOpsGPU.flashAttentionBackwardGPUDeviceResident(
+        if (!TensorOpsGPU.flashAttentionBackwardGPUDeviceResident(
                 dQ.devicePointer(),
                 dK.devicePointer(),
                 dV.devicePointer(),
@@ -84,7 +85,10 @@ final class TensorOpsGpuFlashAttention {
                 s,
                 dHead,
                 scale,
-                heads);
+                heads)) {
+            throw new IllegalStateException(
+                    "FlashAttention backward failed (d_head=" + dHead + ", BH=" + bh + ", S=" + s + ")");
+        }
     }
 
     static boolean flashAttentionForwardGpuDeviceResidentHalf(
@@ -99,7 +103,11 @@ final class TensorOpsGpuFlashAttention {
             float scale,
             int numHeads) {
         TensorOpsGPU.requireCuda("TensorOpsGPU.flashAttentionForwardGpuDeviceResidentHalf");
-        if (dHead != TensorOpsGPU.FLASH_ATTENTION_D_HEAD || qHalf == 0L || kHalf == 0L || vHalf == 0L || oHalf == 0L) {
+        if (!TensorOpsGPU.flashAttentionKernelSupportsHeadDim(dHead)
+                || qHalf == 0L
+                || kHalf == 0L
+                || vHalf == 0L
+                || oHalf == 0L) {
             return false;
         }
         int heads = requireHeads(bh, numHeads);
@@ -123,7 +131,7 @@ final class TensorOpsGpuFlashAttention {
             float scale,
             int numHeads) {
         TensorOpsGPU.requireCuda("TensorOpsGPU.flashAttentionBackwardGpuDeviceResidentHalf");
-        if (dHead != TensorOpsGPU.FLASH_ATTENTION_D_HEAD
+        if (!TensorOpsGPU.flashAttentionKernelSupportsHeadDim(dHead)
                 || qHalf == 0L
                 || kHalf == 0L
                 || vHalf == 0L

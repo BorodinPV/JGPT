@@ -2,13 +2,19 @@
 
 GPT-модель (decoder-only transformer) с **полным обучением на GPU** через JNI + CUDA/cuBLAS.
 
-> **Текущий прогон:** 28L-wide, ~134M — pretrain на ruwiki + классика (`data/books/pretrain_txt`), затем SFT на 60k коротких диалогов (`data/sft/short`). Полный CE по словарю, документы упакованы через `<eos>`, валидация по документам/диалогам, dropout 0.1. 37L SFT и 12L «книги» — старые пути, скрипты сохранены.
+> **Текущий прогон:** 12L-768, ~139M — pretrain с нуля (`d_model=768`, 12 голов, `d_head=64`), тот же BPE 16k и корпус `data/books/pretrain_txt`. Боевой чат пока **28L-wide SFT**. Полный CE, упаковка через `<eos>`, val по документам, dropout 0.1. 28L-wide, 37L SFT и canonical 12L — сохранённые пути.
 
 ---
 
 ## 🚀 Быстрый старт
 
-**28L-wide (~134M): pretrain → SFT → чат** (Windows):
+**12L-768 pretrain (~139M)** (Windows):
+
+```powershell
+.\scripts\windows\jgpt-train-12L-768.cmd --no-build         # pretrain, checkpoints\wide_12L_768_16k_1024
+```
+
+**28L-wide (~134M): готовый SFT → чат** (Windows):
 
 ```powershell
 .\scripts\windows\jgpt-train-28L-wide.cmd --no-build        # pretrain, checkpoints\wide_28L_16k_1024
@@ -41,20 +47,20 @@ Linux: `./scripts/linux/jgpt-train-28L-wide.sh`, `./scripts/linux/jgpt-train-28L
 
 ## 📐 Модель
 
-| Параметр | 28L-wide (текущая) | canonical (без override) |
-|----------|--------------------|--------------------------|
-| Архитектура | Decoder-only GPT, pre-norm | то же |
-| Параметры | ~134M | ~34.9M |
-| d_model | 512 | 384 |
-| Слои | 28 | 12 |
-| Attention heads | 32 (d_head = 16) | 24 (d_head = 16) |
-| FFN | SwiGLU (d_intermediate = 2048) | SwiGLU (1536) |
-| Контекст | 1024 токена | 1024 |
-| Токенизация | BPE 16k, без lowercasing, `<user>`/`<assistant>` | BPE 8k |
-| Позиции | RoPE | RoPE |
-| Нормализация | RMSNorm | RMSNorm |
-| Loss | полный CE по словарю (`JGPT_TRAIN_LOSS_MODE=full`) | по пресету |
-| Регуляризация | dropout 0.1 (residual + embedding), AdamW weight decay только на матрицы | — |
+| Параметр | 12L-768 (текущий pretrain) | 28L-wide | canonical (без override) |
+|----------|----------------------------|----------|--------------------------|
+| Архитектура | Decoder-only GPT, pre-norm | то же | то же |
+| Параметры | ~139M | ~134M | ~34.9M |
+| d_model | 768 | 512 | 384 |
+| Слои | 12 | 28 | 12 |
+| Attention heads | 12 (d_head = 64) | 32 (d_head = 16) | 24 (d_head = 16) |
+| FFN | SwiGLU (d_intermediate = 3072) | SwiGLU (2048) | SwiGLU (1536) |
+| Контекст | 1024 токена | 1024 | 1024 |
+| Токенизация | BPE 16k, без lowercasing, `<user>`/`<assistant>` | то же | BPE 8k |
+| Позиции | RoPE | RoPE | RoPE |
+| Нормализация | RMSNorm | RMSNorm | RMSNorm |
+| Loss | полный CE по словарю (`JGPT_TRAIN_LOSS_MODE=full`) | то же | по пресету |
+| Регуляризация | dropout 0.1 (residual + embedding), AdamW weight decay только на матрицы | то же | — |
 
 Пресеты геометрии — `env/*.env`; `JGPT_MAX_SEQ_LEN` / `JGPT_PRESET_NUM_LAYERS` / `JGPT_D_MODEL` должны совпадать с чекпоинтом.
 
@@ -63,7 +69,7 @@ Linux: `./scripts/linux/jgpt-train-28L-wide.sh`, `./scripts/linux/jgpt-train-28L
 ## ⚡ GPU-ускорение
 
 - **FP16 GEMM** — cuBLAS GemmEx + Tensor Cores
-- **FlashAttention-2** — cuDNN SDPA (fused, FP16), fallback WMMA
+- **FlashAttention-2** — cuDNN SDPA (fused, FP16, `d_head` 8..256 кратный 8); fallback WMMA только `d_head=16`
 - **Полный CE по словарю на GPU** — логиты и ∂CE на устройстве, один GEMM на LM head (быстрее sampled-пути и без смещения objective)
 - **Fused-операции** — RMSNorm + FFN, RMSNorm + LM head via cuBLAS
 - **Полный GPU-цикл** — forward, backward, optimiser — всё на VRAM (канонический путь при CUDA; отдельные `JGPT_*` GPU-флаги больше не нужны)
@@ -79,6 +85,7 @@ Linux: `./scripts/linux/jgpt-train-28L-wide.sh`, `./scripts/linux/jgpt-train-28L
 
 | Режим | Tokens/sec (порядок) |
 |-------|----------------------|
+| 12L-768, seq 1024, batch 4×16, полный CE + dropout | ~18 000 (шаг ≈ 3.7 с) |
 | 28L-wide, seq 1024, batch 4×16, полный CE + dropout | ~12 000 (шаг ≈ 5.3 с) |
 | 28L-wide SFT, batch 4×8 | ~12 000 (шаг ≈ 2.7 с) |
 | 37L SFT, seq 2048, batch 4×32, sampled CE | ~9 000–10 000 |
@@ -122,13 +129,19 @@ MIT — см. файл [LICENSE](LICENSE).
 
 GPT model (decoder-only transformer) with **full GPU training** via JNI + CUDA/cuBLAS.
 
-> **Current run:** 28L-wide, ~134M — pretrain on ruwiki + classics (`data/books/pretrain_txt`), then SFT on 60k short dialogs (`data/sft/short`). Full-vocab CE, documents packed via `<eos>`, validation split by document/dialog, dropout 0.1. 37L SFT and the 12L "books" path are legacy; their scripts remain.
+> **Current run:** 12L-768, ~139M from-scratch pretrain (`d_model=768`, 12 heads, `d_head=64`), same 16k BPE and `data/books/pretrain_txt`. Production chat is still **28L-wide SFT**. Full-vocab CE, `<eos>` packing, document-level val, dropout 0.1. 28L-wide, 37L SFT and canonical 12L remain as older paths.
 
 ---
 
 ## 🚀 Quick Start
 
-**28L-wide (~134M): pretrain → SFT → chat** (Windows):
+**12L-768 pretrain (~139M)** (Windows):
+
+```powershell
+.\scripts\windows\jgpt-train-12L-768.cmd --no-build         # pretrain, checkpoints\wide_12L_768_16k_1024
+```
+
+**28L-wide (~134M): existing SFT → chat** (Windows):
 
 ```powershell
 .\scripts\windows\jgpt-train-28L-wide.cmd --no-build        # pretrain, checkpoints\wide_28L_16k_1024
@@ -161,20 +174,20 @@ Place `.txt` files in `data/books/`. Script map: [scripts/README.md](scripts/REA
 
 ## 📐 Model
 
-| Parameter | 28L-wide (current) | canonical (no overrides) |
-|-----------|--------------------|--------------------------|
-| Architecture | Decoder-only GPT, pre-norm | same |
-| Parameters | ~134M | ~34.9M |
-| d_model | 512 | 384 |
-| Layers | 28 | 12 |
-| Attention heads | 32 (d_head = 16) | 24 (d_head = 16) |
-| FFN | SwiGLU (d_intermediate = 2048) | SwiGLU (1536) |
-| Context | 1024 tokens | 1024 |
-| Tokenization | BPE 16k, no lowercasing, `<user>`/`<assistant>` | BPE 8k |
-| Positions | RoPE | RoPE |
-| Normalization | RMSNorm | RMSNorm |
-| Loss | full-vocab CE (`JGPT_TRAIN_LOSS_MODE=full`) | per preset |
-| Regularization | dropout 0.1 (residual + embedding), AdamW weight decay on matrices only | — |
+| Parameter | 12L-768 (current pretrain) | 28L-wide | canonical (no overrides) |
+|-----------|----------------------------|----------|--------------------------|
+| Architecture | Decoder-only GPT, pre-norm | same | same |
+| Parameters | ~139M | ~134M | ~34.9M |
+| d_model | 768 | 512 | 384 |
+| Layers | 12 | 28 | 12 |
+| Attention heads | 12 (d_head = 64) | 32 (d_head = 16) | 24 (d_head = 16) |
+| FFN | SwiGLU (d_intermediate = 3072) | SwiGLU (2048) | SwiGLU (1536) |
+| Context | 1024 tokens | 1024 | 1024 |
+| Tokenization | BPE 16k, no lowercasing, `<user>`/`<assistant>` | same | BPE 8k |
+| Positions | RoPE | RoPE | RoPE |
+| Normalization | RMSNorm | RMSNorm | RMSNorm |
+| Loss | full-vocab CE (`JGPT_TRAIN_LOSS_MODE=full`) | same | per preset |
+| Regularization | dropout 0.1 (residual + embedding), AdamW weight decay on matrices only | same | — |
 
 Geometry presets live in `env/*.env`; `JGPT_MAX_SEQ_LEN` / `JGPT_PRESET_NUM_LAYERS` / `JGPT_D_MODEL` must match the checkpoint.
 
@@ -183,7 +196,7 @@ Geometry presets live in `env/*.env`; `JGPT_MAX_SEQ_LEN` / `JGPT_PRESET_NUM_LAYE
 ## ⚡ GPU Acceleration
 
 - **FP16 GEMM** — cuBLAS GemmEx + Tensor Cores
-- **FlashAttention-2** — cuDNN SDPA (fused, FP16), WMMA fallback
+- **FlashAttention-2** — cuDNN SDPA (fused, FP16, `d_head` 8..256, multiple of 8); WMMA fallback only at `d_head=16`
 - **Full-vocab CE on GPU** — logits and ∂CE on device, one GEMM for the LM head (faster than the sampled path and an unbiased objective)
 - **Fused operations** — RMSNorm + FFN, RMSNorm + LM head via cuBLAS
 - **Full GPU cycle** — forward, backward, optimiser — all in VRAM (canonical path when CUDA is available; separate `JGPT_*` GPU flags are no longer required)
@@ -199,6 +212,7 @@ Geometry presets live in `env/*.env`; `JGPT_MAX_SEQ_LEN` / `JGPT_PRESET_NUM_LAYE
 
 | Mode | Tokens/sec (ballpark) |
 |------|----------------------|
+| 12L-768, seq 1024, batch 4×16, full CE + dropout | ~18 000 (step ≈ 3.7 s) |
 | 28L-wide, seq 1024, batch 4×16, full CE + dropout | ~12 000 (step ≈ 5.3 s) |
 | 28L-wide SFT, batch 4×8 | ~12 000 (step ≈ 2.7 s) |
 | 37L SFT, seq 2048, batch 4×32, sampled CE | ~9 000–10 000 |

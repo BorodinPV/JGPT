@@ -21,9 +21,9 @@ void jgpt_cuda_graph_prewarm_sdpa_aux_and_cublas(int bAttn, int seqLen, int dK, 
 
 /**
  * FlashAttention graph prime: {@code fa_ensure_D} + cudaFuncSetAttribute для FA-ядер
- * + cuDNN SDPA dummy execute (настоящие B×H, без S×S SDPA aux).
+ * + cuDNN SDPA dummy execute (настоящие B×H, runtime d_head).
  */
-void jgpt_cuda_graph_prewarm_flash_attn(int batch, int numHeads, int seqLen);
+void jgpt_cuda_graph_prewarm_flash_attn(int batch, int numHeads, int seqLen, int dHead);
 
 /**
  * Отладка CUDA graph: текущие thread-local SDPA aux (non-graph и graph-only) и их размеры в байтах.

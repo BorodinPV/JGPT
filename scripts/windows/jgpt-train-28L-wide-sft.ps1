@@ -29,6 +29,7 @@ $SkipBuild = $false
 $RestartPlan = $false
 $CkptSubdirArg = $null
 $SeedFrom = $null
+$LogExplicit = $false
 
 function Show-Usage {
     Write-Host @"
@@ -38,6 +39,8 @@ SFT after 28L-wide pretrain (one dialog per window, role tokens).
 Data: data\sft\clean (built from data\sft\raw by scripts\sft-filter-clean.py if empty).
       --data-dir data\sft\short -> old length-only filter.
       --data-dir data\sft\exam -> synthetic exam.jsonl (tiny; memorizes, not a real SFT).
+      --data-dir data\sft\facts -> unique short factual Q&A (second-stage SFT).
+      --data-dir data\sft\mix -> clean + facts with core repeats (sft-make-mix.py).
 Preset: env\28L-wide-sft.env (full-vocab CE, LR 5e-5, 2 epochs)
 Checkpoints: checkpoints\wide_28L_sft
 Seeds from checkpoints\wide_28L_16k_1024\model_best.bin (or model_final.bin), fresh Adam.
@@ -47,6 +50,7 @@ Options:
   --env PATH        preset env file (default: env\28L-wide-sft.env)
   --ckpt-dir NAME   checkpoints\<NAME> (default: JGPT_CHECKPOINT_SUBDIR / wide_28L_sft)
   --seed-from PATH  copy these weights to model_final.bin when the ckpt dir has no Adam
+  --log PATH        training log file (default: training_28L_wide_sft.log)
   --restart-plan    keep weights + Adam from the newest checkpoint, reset step/LR/epoch/best
                     (= JGPT_FINETUNE=1 for this run only)
   --fresh           archive ONLY the target ckpt dir (tokenizer stays)
@@ -258,6 +262,16 @@ while ($i -lt $argList.Count) {
             $SeedFrom = $argList[$i + 1]
             $i += 2
         }
+        "--log" {
+            if ($i + 1 -ge $argList.Count) {
+                Write-Host "[28L-WIDE-SFT] ERROR: --log requires a path" -ForegroundColor Red
+                Show-Usage
+                exit 1
+            }
+            $LogFile = $argList[$i + 1]
+            $LogExplicit = $true
+            $i += 2
+        }
         "--fresh" { $DoFresh = $true; $i += 1 }
         "--no-build" { $SkipBuild = $true; $i += 1 }
         "--restart-plan" { $RestartPlan = $true; $i += 1 }
@@ -272,6 +286,9 @@ while ($i -lt $argList.Count) {
 
 if (-not [System.IO.Path]::IsPathRooted($EnvFile)) {
     $EnvFile = Join-Path $Root $EnvFile
+}
+if (-not [System.IO.Path]::IsPathRooted($LogFile)) {
+    $LogFile = Join-Path $Root $LogFile
 }
 if (-not (Test-Path -LiteralPath $EnvFile)) {
     Write-Host "[28L-WIDE-SFT] ERROR: missing preset: $EnvFile" -ForegroundColor Red
@@ -310,6 +327,14 @@ if ($jsonlBefore -eq 0) {
         $makePy = Join-Path $Root "scripts\sft-make-exam.py"
         Write-Host "[28L-WIDE-SFT] generating exam JSONL -> $DataDir"
         & $py $makePy --dst (Join-Path $DataDir "exam.jsonl")
+    } elseif ($dataLeaf -eq "facts") {
+        $makePy = Join-Path $Root "scripts\sft-make-facts.py"
+        Write-Host "[28L-WIDE-SFT] generating factual Q&A JSONL -> $DataDir"
+        & $py $makePy --dst (Join-Path $DataDir "facts.jsonl")
+    } elseif ($dataLeaf -eq "mix") {
+        $makePy = Join-Path $Root "scripts\sft-make-mix.py"
+        Write-Host "[28L-WIDE-SFT] mixing clean + facts -> $DataDir"
+        & $py $makePy --dst-dir $DataDir
     } elseif ($dataLeaf -eq "short") {
         $filterPy = Join-Path $Root "scripts\sft-filter-short.py"
         $rawDir = Join-Path $Root "data\sft\raw"
@@ -367,7 +392,9 @@ if (-not $env:JGPT_CHECKPOINT_SUBDIR) {
 # default $CkptDir above instead of treating $($env:...) as a Windows path.
 $CkptDir = Join-Path $Root ("checkpoints\" + $env:JGPT_CHECKPOINT_SUBDIR)
 $CkptBackup = Join-Path $Root ("checkpoints\" + $env:JGPT_CHECKPOINT_SUBDIR + "_prev_backup")
-$LogFile = Join-Path $Root ("training_" + $env:JGPT_CHECKPOINT_SUBDIR + ".log")
+if (-not $LogExplicit) {
+    $LogFile = Join-Path $Root ("training_" + $env:JGPT_CHECKPOINT_SUBDIR + ".log")
+}
 
 $javaHome = Find-JavaHome
 if (-not $javaHome) {

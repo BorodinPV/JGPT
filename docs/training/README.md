@@ -6,6 +6,7 @@
 
 | Способ | Команда |
 |--------|---------|
+| **12L-768 pretrain ~139M** (Windows) | `.\scripts\windows\jgpt-train-12L-768.cmd --no-build` |
 | **28L-wide pretrain ~134M** (Windows) | `.\scripts\windows\jgpt-train-28L-wide.cmd --no-build` |
 | **28L-wide SFT** (Windows) | `.\scripts\windows\jgpt-train-28L-wide-sft.cmd --no-build` |
 | То же (Linux) | `./scripts/linux/jgpt-train-28L-wide.sh`, `./scripts/linux/jgpt-train-28L-wide-sft.sh` |
@@ -16,23 +17,23 @@
 
 Карта скриптов: [scripts/README.md](../../scripts/README.md).
 
-**Производительность (RTX 3080 10 GB):** 28L-wide full CE ~12k tok/s (шаг 5.3 с на 65 536 токенов); 37L SFT seq 2048 ~9–10k; 12L `02-stable` ~26k.
+**Производительность (RTX 3080 10 GB):** 12L-768 full CE ~18k tok/s (шаг 3.7 с); 28L-wide ~12k (шаг 5.3 с); 37L SFT seq 2048 ~9–10k; canonical 12L `02-stable` ~26k.
 
 ### Геометрия модели
 
-| Параметр | 28L-wide (`env/28L-wide-*.env`) | canonical (`LLMConfig.canonical()`) |
-|----------|---------------------------------|-------------------------------------|
-| vocab | 16000 (`checkpoints/tokenizer_wide_16k.bin`, без lowercasing, `<user>`/`<assistant>`) | 8000 |
-| seq | 1024 | 1024 |
-| d_model | 512 | 384 |
-| heads | 32 (d_head = 16) | 24 (d_head = 16) |
-| слои | 28 | 12 |
-| SwiGLU d_intermediate | 2048 | 1536 |
-| параметры | ~134M | ~34.9M |
+| Параметр | 12L-768 (`env/12L-768-pretrain.env`) | 28L-wide (`env/28L-wide-*.env`) | canonical (`LLMConfig.canonical()`) |
+|----------|-------------------------------------|---------------------------------|-------------------------------------|
+| vocab | 16000 (`checkpoints/tokenizer_wide_16k.bin`, без lowercasing, `<user>`/`<assistant>`) | то же | 8000 |
+| seq | 1024 | 1024 | 1024 |
+| d_model | 768 | 512 | 384 |
+| heads | 12 (d_head = 64) | 32 (d_head = 16) | 24 (d_head = 16) |
+| слои | 12 | 28 | 12 |
+| SwiGLU d_intermediate | 3072 | 2048 | 1536 |
+| параметры | ~139M | ~134M | ~34.9M |
 
 `JGPT_MAX_SEQ_LEN` / `JGPT_PRESET_NUM_LAYERS` / `JGPT_D_MODEL` / `JGPT_NUM_HEADS` в `env/*.env` должны совпадать с чекпоинтом — иначе `shape mismatch` при загрузке весов. GUI берёт геометрию для чата из пресета, чей `JGPT_CHECKPOINT_SUBDIR` совпадает с каталогом модели.
 
-### Loss и данные (28L-wide)
+### Loss и данные (12L-768 / 28L-wide)
 
 - `JGPT_TRAIN_LOSS_MODE=full` — CE по всему словарю. Sampled CE (384 равномерных негативов из 16k) почти никогда не штрафует правдоподобные, но неверные токены: модель выучивает стиль, а не факты; к тому же gather-голова медленнее одного GEMM.
 - Pretrain: документы кодируются целиком и пакуются в один поток через `<eos>` (короткие статьи и хвосты не теряются). Train/val делится **по документам** (`JGPT_VAL_FRACTION=0.05`), а не по окнам — иначе val утекает из тех же книг.

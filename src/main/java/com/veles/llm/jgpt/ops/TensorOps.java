@@ -97,7 +97,8 @@ public final class TensorOps {
         synchronized (fw.exclusiveUseLock()) {
             fw.ensureFfnNormResidual(rows, dModel, dIntermediate);
         }
-        if (cachesPerLayer != null && !TensorOpsGPU.FLASH_ATTENTION) {
+        if (cachesPerLayer != null
+                && !TensorOpsGPU.flashAttentionSupportsHeadDim(dModel / numHeads)) {
             int bAttn = Math.multiplyExact(batch, numHeads);
             int probFloats = Math.multiplyExact(Math.multiplyExact(bAttn, seqLen), seqLen);
             for (BlockActivationCacheDevice c : cachesPerLayer) {
@@ -1545,7 +1546,7 @@ public final class TensorOps {
             return false;
         }
         int headFloats = Math.multiplyExact(Math.multiplyExact(Math.multiplyExact(batch, numHeads), seqLen), dHead);
-        boolean useFlash = TensorOpsGPU.FLASH_ATTENTION && dHead == 16;
+        boolean useFlash = TensorOpsGPU.flashAttentionSupportsHeadDim(dHead);
         int probFloats = useFlash ? 0 : Math.multiplyExact(Math.multiplyExact(batch * numHeads, seqLen), seqLen);
         GpuFloatBuffer probsWrite = (!useFlash && devCache != null) ? devCache.attnProbsWriteBufferAsFloat(probFloats) : null;
         GpuAttentionResidentWorkspace ws = GpuAttentionResidentWorkspace.local();

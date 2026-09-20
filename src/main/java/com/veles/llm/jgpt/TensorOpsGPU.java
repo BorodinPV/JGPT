@@ -88,7 +88,8 @@ public final class TensorOpsGPU {
     /**
      * FlashAttention-2 forward/backward вместо классического O(S²) softmax.
      * Включается: {@code JGPT_FLASH_ATTENTION=1}.
-     * Требует d_head == 16 (kFaDh в CUDA).  При несоответствии автоматически отключается.
+     * При cuDNN SDPA — {@code d_head} 8..256, кратный 8. Без cuDNN остаётся только WMMA
+     * {@link #FLASH_ATTENTION_D_HEAD} (16). Иначе путь падает на обычный SDPA (S×S).
      */
     public static final boolean FLASH_ATTENTION;
 
@@ -140,12 +141,12 @@ public final class TensorOpsGPU {
         if (FLASH_ATTENTION) {
             if (available && cudnnSdpaAvailable0()) {
                 log.info(
-                        "[TensorOpsGPU] FlashAttention-2: cuDNN SDPA (FP16 fused, B×H heads, d_head=16); fallback — WMMA");
+                        "[TensorOpsGPU] FlashAttention-2: cuDNN SDPA (FP16 fused, B×H heads, d_head 8..256 step 8); WMMA fallback d_head=16");
             } else if (FP16_MATMUL) {
                 log.info(
-                        "[TensorOpsGPU] FlashAttention-2: включён (d_head=16); FP16 I/O + Tensor Core WMMA QK^T");
+                        "[TensorOpsGPU] FlashAttention-2: включён; без cuDNN только d_head=16 (WMMA QK^T)");
             } else {
-                log.info("[TensorOpsGPU] FlashAttention-2: включён (d_head=16 обязателен)");
+                log.info("[TensorOpsGPU] FlashAttention-2: включён; без cuDNN только d_head=16");
             }
         }
 
@@ -1003,18 +1004,25 @@ public final class TensorOpsGPU {
             boolean useFp16Softmax);
 
     /**
-     * Размер головы для скомпилированных CUDA ядер FlashAttention-2 (causal); иной d_head на этом пути не
-     * поддерживается.
+     * {@code d_head} скомпилированных WMMA/FP32 Flash-ядер. cuDNN SDPA принимает runtime {@code d_head}
+     * ({@link #flashAttentionSupportsHeadDim(int)}).
      */
     public static final int FLASH_ATTENTION_D_HEAD = 16;
 
+    /** Минимум / максимум / шаг {@code d_head} для cuDNN fused SDPA (FP16 Tensor Cores). */
+    public static final int FLASH_ATTENTION_CUDNN_D_HEAD_MIN = 8;
+
+    public static final int FLASH_ATTENTION_CUDNN_D_HEAD_MAX = 256;
+
+    public static final int FLASH_ATTENTION_CUDNN_D_HEAD_ALIGN = 8;
+
     /** FlashAttention-2 forward (causal). Q/K/V/O=[BH,S,dHead], LSE=[BH,S]. BH=batch*numHeads. */
-    static native void flashAttentionForwardGPUDeviceResident(
+    static native boolean flashAttentionForwardGPUDeviceResident(
             long dQPtr, long dKPtr, long dVPtr, long dOutPtr, long dLSEPtr,
             int BH, int S, int dHead, float scale, int numHeads);
 
     /** FlashAttention-2 backward (causal). Q/K/V/O/dO/LSE → dQ/dK/dV. */
-    static native void flashAttentionBackwardGPUDeviceResident(
+    static native boolean flashAttentionBackwardGPUDeviceResident(
             long dQPtr,
             long dKPtr,
             long dVPtr,
@@ -1055,7 +1063,7 @@ public final class TensorOpsGPU {
             float scale,
             int numHeads);
 
-    /** Вызов FlashAttention-2 forward. BH = batch*numHeads; {@code dHead} должен быть {@link #FLASH_ATTENTION_D_HEAD}. */
+    /** Вызов FlashAttention-2 forward. BH = batch*numHeads. */
     public static void flashAttentionForwardGpuDeviceResident(
             GpuFloatBuffer dQ, GpuFloatBuffer dK, GpuFloatBuffer dV,
             GpuFloatBuffer dOut, GpuFloatBuffer dLSE,
@@ -1072,7 +1080,7 @@ public final class TensorOpsGPU {
                 dQ, dK, dV, dOut, dLSE, BH, S, dHead, scale, numHeads);
     }
 
-    /** Вызов FlashAttention-2 backward; {@code dHead} — как во forward, должен быть {@link #FLASH_ATTENTION_D_HEAD}. */
+    /** Вызов FlashAttention-2 backward; {@code dHead} — как во forward. */
     public static void flashAttentionBackwardGpuDeviceResident(
             GpuFloatBuffer dQ, GpuFloatBuffer dK, GpuFloatBuffer dV,
             GpuFloatBuffer dO, GpuFloatBuffer dOGrad, GpuFloatBuffer dLSE,
@@ -1470,6 +1478,30 @@ public final class TensorOpsGPU {
     /** cuDNN fused SDPA (FlashAttention) собран и не выключен {@code JGPT_CUDNN_SDPA=0}. */
     public static boolean cudnnSdpaAvailable() {
         return GPU_AVAILABLE && cudnnSdpaAvailable0();
+    }
+
+    /**
+     * Ядро FA умеет этот {@code d_head} (cuDNN 8..256 step 8, иначе только {@link #FLASH_ATTENTION_D_HEAD}).
+     * Флаг {@link #FLASH_ATTENTION} не учитывается — для тестов натива.
+     */
+    public static boolean flashAttentionKernelSupportsHeadDim(int dHead) {
+        if (dHead <= 0 || (dHead & 1) != 0) {
+            return false;
+        }
+        if (cudnnSdpaAvailable()) {
+            return dHead >= FLASH_ATTENTION_CUDNN_D_HEAD_MIN
+                    && dHead <= FLASH_ATTENTION_CUDNN_D_HEAD_MAX
+                    && dHead % FLASH_ATTENTION_CUDNN_D_HEAD_ALIGN == 0;
+        }
+        return dHead == FLASH_ATTENTION_D_HEAD;
+    }
+
+    /**
+     * Идти FlashAttention в train/infer: {@link #FLASH_ATTENTION} и поддерживаемый {@code d_head}.
+     * Иначе классический S×S SDPA.
+     */
+    public static boolean flashAttentionSupportsHeadDim(int dHead) {
+        return FLASH_ATTENTION && flashAttentionKernelSupportsHeadDim(dHead);
     }
 
     /** {@code eps} для RMSNorm: env/property или дефолт по {@link #useFp16Matmul()}. */

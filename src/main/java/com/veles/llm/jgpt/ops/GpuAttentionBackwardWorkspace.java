@@ -102,7 +102,7 @@ final class GpuAttentionBackwardWorkspace {
                     "dModel must be divisible by numHeads: dModel=" + dModel + ", numHeads=" + numHeads);
         }
         int dHead = dModel / numHeads;
-        boolean flash = TensorOpsGPU.FLASH_ATTENTION && dHead == TensorOpsGPU.FLASH_ATTENTION_D_HEAD;
+        boolean flash = TensorOpsGPU.flashAttentionSupportsHeadDim(dHead);
         if (batch == cachedBatch
                 && numHeads == cachedNumHeads
                 && seqLen == cachedSeqLen

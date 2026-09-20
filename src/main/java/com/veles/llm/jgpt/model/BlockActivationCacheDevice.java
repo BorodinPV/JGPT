@@ -431,7 +431,7 @@ public final class BlockActivationCacheDevice implements AutoCloseable {
                         mulExact(DIM_BATCH_HEADS_SEQ, batchHeads, (long) seqLen),
                         (long) dHead);
         // In flash attention mode attnProbs (S²) is replaced by LSE + O_heads (both tiny/moderate).
-        boolean flash = TensorOpsGPU.FLASH_ATTENTION;
+        boolean flash = TensorOpsGPU.flashAttentionSupportsHeadDim(dHead);
         long probs =
                 flash
                         ? 0L

@@ -58,8 +58,14 @@ final class TensorOpsGpuDeviceStreamGraph {
         if (dModel % numHeads != 0) {
             throw new IllegalArgumentException("dModel must be divisible by numHeads");
         }
+        int dHead = dModel / numHeads;
         TensorOpsGPU.decoderGraphPrewarmDeviceOps0(
-                batch, seqLen, dModel, numHeads, dIntermediate, TensorOpsGPU.FLASH_ATTENTION ? 1 : 0);
+                batch,
+                seqLen,
+                dModel,
+                numHeads,
+                dIntermediate,
+                TensorOpsGPU.flashAttentionSupportsHeadDim(dHead) ? 1 : 0);
     }
 
     static boolean cudaStreamBeginCapture() {

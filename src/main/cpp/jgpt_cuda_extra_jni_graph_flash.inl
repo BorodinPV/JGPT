@@ -49,12 +49,17 @@ extern "C" void jgpt_cuda_graph_prewarm_sdpa_aux_and_cublas(int bAttn, int seqLe
     (void) batched_sgemm_row_major_extra(g2a, g2b, g2c, bAttn, seqLen, seqLen, dV, 1.0f, 0.0f);
 }
 
-extern "C" void jgpt_cuda_graph_prewarm_flash_attn(int batch, int numHeads, int seqLen) {
+extern "C" void jgpt_cuda_graph_prewarm_flash_attn(int batch, int numHeads, int seqLen, int dHead) {
+    if (batch <= 0 || numHeads <= 0 || seqLen <= 0 || dHead <= 0) {
+        return;
+    }
     jgpt_cuda_ensure_stream();
     const int bAttn = batch * numHeads;
-    jgpt_cuda_flash_attn_prewarm_kernels(bAttn, seqLen);
-    const float scale = 1.0f / 4.0f; /* d_head=16 */
-    jgpt_cudnn_sdpa_prewarm(batch, numHeads, seqLen, 16, scale);
+    if (dHead == kFaDh) {
+        jgpt_cuda_flash_attn_prewarm_kernels(bAttn, seqLen);
+    }
+    const float scale = 1.0f / sqrtf((float) dHead);
+    jgpt_cudnn_sdpa_prewarm(batch, numHeads, seqLen, dHead, scale);
 }
 
 void jgpt_cuda_extra_cleanup(void) {
@@ -137,20 +142,14 @@ JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_cudnnSdpaAvailab
     return jgpt_cudnn_sdpa_available() ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_flashAttentionForwardGPUDeviceResident(
+JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_flashAttentionForwardGPUDeviceResident(
     JNIEnv* env, jclass clazz,
     jlong dQPtr, jlong dKPtr, jlong dVPtr, jlong dOutPtr, jlong dLSEPtr,
     jint BH, jint S, jint dHead, jfloat scale, jint numHeads)
 {
     (void) env; (void) clazz;
-    if (!dQPtr || !dKPtr || !dVPtr || !dOutPtr || !dLSEPtr || BH <= 0 || S <= 0) return;
-    if (dHead != static_cast<jint>(kFaDh)) {
-        fprintf(
-                stderr,
-                "FlashAttention forward: compiled for d_head=%d, got d_head=%d\n",
-                kFaDh,
-                static_cast<int>(dHead));
-        return;
+    if (!dQPtr || !dKPtr || !dVPtr || !dOutPtr || !dLSEPtr || BH <= 0 || S <= 0 || dHead <= 0) {
+        return JNI_FALSE;
     }
 
     /* dLSEPtr — буфер вызывающего на устройстве [BH*S] float. */
@@ -163,10 +162,13 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_flashAttentionForwar
                 reinterpret_cast<float*>(static_cast<uintptr_t>(dLSEPtr)),
                 BH,
                 S,
+                dHead,
                 scale,
                 numHeads)) {
         fprintf(stderr, "flashAttentionForwardGPUDeviceResident: flash_attn_fwd_run failed\n");
+        return JNI_FALSE;
     }
+    return JNI_TRUE;
 }
 
 // ----------------------------------------------------------------
@@ -176,7 +178,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_flashAttentionForwar
 //  LSE = log-sum-exp from fwd     [BH, S]
 //  Outputs: dQ, dK, dV           [BH, S, Dh]
 // ----------------------------------------------------------------
-JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_flashAttentionBackwardGPUDeviceResident(
+JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_flashAttentionBackwardGPUDeviceResident(
     JNIEnv* env, jclass clazz,
     jlong dQPtr, jlong dKPtr, jlong dVPtr,
     jlong dOPtr, jlong dOGradPtr, jlong dLSEPtr,
@@ -185,18 +187,12 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_flashAttentionBackwa
 {
     (void) env; (void) clazz;
     if (!dQPtr || !dKPtr || !dVPtr || !dOPtr || !dOGradPtr || !dLSEPtr
-            || !dGradQPtr || !dGradKPtr || !dGradVPtr || BH <= 0 || S <= 0) return;
-    if (dHead != static_cast<jint>(kFaDh)) {
-        fprintf(
-                stderr,
-                "FlashAttention backward: compiled for d_head=%d, got d_head=%d\n",
-                kFaDh,
-                static_cast<int>(dHead));
-        return;
+            || !dGradQPtr || !dGradKPtr || !dGradVPtr || BH <= 0 || S <= 0 || dHead <= 0) {
+        return JNI_FALSE;
     }
 
     size_t D_bytes = (size_t)BH * S * sizeof(float);
-    if (!fa_ensure_D(D_bytes)) return;
+    if (!fa_ensure_D(D_bytes)) return JNI_FALSE;
 
     jgpt_cuda_ensure_stream();
     if (!flash_attn_bwd_run(
@@ -211,10 +207,13 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_flashAttentionBackwa
                 reinterpret_cast<float*>(static_cast<uintptr_t>(dGradVPtr)),
                 BH,
                 S,
+                dHead,
                 scale,
                 numHeads)) {
         fprintf(stderr, "flashAttentionBackwardGPUDeviceResident: flash_attn_bwd_run failed\n");
+        return JNI_FALSE;
     }
+    return JNI_TRUE;
 }
 
 JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_flashAttentionForwardGPUDeviceResidentHalf(
@@ -224,10 +223,7 @@ JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_flashAttentionFo
 {
     (void) env;
     (void) clazz;
-    if (!dQPtr || !dKPtr || !dVPtr || !dOutPtr || !dLSEPtr || BH <= 0 || S <= 0) {
-        return JNI_FALSE;
-    }
-    if (dHead != static_cast<jint>(kFaDh)) {
+    if (!dQPtr || !dKPtr || !dVPtr || !dOutPtr || !dLSEPtr || BH <= 0 || S <= 0 || dHead <= 0) {
         return JNI_FALSE;
     }
     int batch = BH;
@@ -243,7 +239,7 @@ JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_flashAttentionFo
                 batch,
                 heads,
                 S,
-                kFaDh,
+                dHead,
                 scale)) {
         return JNI_FALSE;
     }
@@ -260,10 +256,7 @@ JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_flashAttentionBa
     (void) env;
     (void) clazz;
     if (!dQPtr || !dKPtr || !dVPtr || !dOPtr || !dOGradPtr || !dLSEPtr
-            || !dGradQPtr || !dGradKPtr || !dGradVPtr || BH <= 0 || S <= 0) {
-        return JNI_FALSE;
-    }
-    if (dHead != static_cast<jint>(kFaDh)) {
+            || !dGradQPtr || !dGradKPtr || !dGradVPtr || BH <= 0 || S <= 0 || dHead <= 0) {
         return JNI_FALSE;
     }
     int batch = BH;
@@ -283,7 +276,7 @@ JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_flashAttentionBa
                 batch,
                 heads,
                 S,
-                kFaDh,
+                dHead,
                 scale)) {
         return JNI_FALSE;
     }

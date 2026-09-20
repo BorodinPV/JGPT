@@ -28,10 +28,28 @@ class FlashAttnFp16ParityTest {
     }
 
     @Test
+    void forwardMatchesCausalSoftmax_dHead32And64() {
+        Assumptions.assumeTrue(
+                TensorOpsGPU.isGpuAvailable() && TensorOpsGPU.cudnnSdpaAvailable(), "cuDNN SDPA");
+        Assumptions.assumeTrue(TensorOpsGPU.flashAttentionKernelSupportsHeadDim(32), "FA d_head=32");
+        Assumptions.assumeTrue(TensorOpsGPU.flashAttentionKernelSupportsHeadDim(64), "FA d_head=64");
+        compareForwardHeadsDh(2, 2, 64, 32, 0x91);
+        compareForwardHeadsDh(1, 2, 64, 64, 0x92);
+    }
+
+    @Test
     void backwardMatchesReference() {
         Assumptions.assumeTrue(TensorOpsGPU.isGpuAvailable(), "CUDA");
         compareBackward(2, 64, 0x71);
         compareBackwardHeads(2, 4, 64, 0x72);
+    }
+
+    @Test
+    void backwardMatchesReference_dHead32() {
+        Assumptions.assumeTrue(
+                TensorOpsGPU.isGpuAvailable() && TensorOpsGPU.cudnnSdpaAvailable(), "cuDNN SDPA");
+        Assumptions.assumeTrue(TensorOpsGPU.flashAttentionKernelSupportsHeadDim(32), "FA d_head=32");
+        compareBackwardHeadsDh(2, 2, 64, 32, 0x93);
     }
 
     @Test
@@ -91,15 +109,19 @@ class FlashAttnFp16ParityTest {
     }
 
     private static void compareForwardHeads(int batch, int heads, int s, int seed) {
+        compareForwardHeadsDh(batch, heads, s, DH, seed);
+    }
+
+    private static void compareForwardHeadsDh(int batch, int heads, int s, int dh, int seed) {
         int bh = batch * heads;
-        int n = bh * s * DH;
+        int n = bh * s * dh;
         float[] q = randn(n, seed);
         float[] k = randn(n, seed + 1);
         float[] v = randn(n, seed + 2);
-        float scale = 1f / (float) Math.sqrt(DH);
+        float scale = 1f / (float) Math.sqrt(dh);
         float[] expO = new float[n];
         float[] expLse = new float[bh * s];
-        cpuForward(q, k, v, expO, expLse, bh, s, scale);
+        cpuForward(q, k, v, expO, expLse, bh, s, dh, scale);
 
         try (GpuFloatBuffer dQ = GpuFloatBuffer.allocate(n);
                 GpuFloatBuffer dK = GpuFloatBuffer.allocate(n);
@@ -109,7 +131,7 @@ class FlashAttnFp16ParityTest {
             dQ.copyFrom(q, 0, n);
             dK.copyFrom(k, 0, n);
             dV.copyFrom(v, 0, n);
-            TensorOpsGPU.flashAttentionForwardGpuDeviceResident(dQ, dK, dV, dO, dLse, bh, s, DH, scale, heads);
+            TensorOpsGPU.flashAttentionForwardGpuDeviceResident(dQ, dK, dV, dO, dLse, bh, s, dh, scale, heads);
             TensorOpsGPU.synchronizeStream();
             float[] gotO = new float[n];
             float[] gotLse = new float[bh * s];
@@ -126,20 +148,24 @@ class FlashAttnFp16ParityTest {
     }
 
     private static void compareBackwardHeads(int batch, int heads, int s, int seed) {
+        compareBackwardHeadsDh(batch, heads, s, DH, seed);
+    }
+
+    private static void compareBackwardHeadsDh(int batch, int heads, int s, int dh, int seed) {
         int bh = batch * heads;
-        int n = bh * s * DH;
+        int n = bh * s * dh;
         float[] q = randn(n, seed);
         float[] k = randn(n, seed + 1);
         float[] v = randn(n, seed + 2);
         float[] dO = randn(n, seed + 3);
-        float scale = 1f / (float) Math.sqrt(DH);
+        float scale = 1f / (float) Math.sqrt(dh);
         float[] o = new float[n];
         float[] lse = new float[bh * s];
-        cpuForward(q, k, v, o, lse, bh, s, scale);
+        cpuForward(q, k, v, o, lse, bh, s, dh, scale);
         float[] expDq = new float[n];
         float[] expDk = new float[n];
         float[] expDv = new float[n];
-        cpuBackward(q, k, v, o, dO, lse, expDq, expDk, expDv, bh, s, scale);
+        cpuBackward(q, k, v, o, dO, lse, expDq, expDk, expDv, bh, s, dh, scale);
 
         try (GpuFloatBuffer gQ = GpuFloatBuffer.allocate(n);
                 GpuFloatBuffer gK = GpuFloatBuffer.allocate(n);
@@ -157,7 +183,7 @@ class FlashAttnFp16ParityTest {
             gDo.copyFrom(dO, 0, n);
             gLse.copyFrom(lse, 0, bh * s);
             TensorOpsGPU.flashAttentionBackwardGpuDeviceResident(
-                    gQ, gK, gV, gO, gDo, gLse, gDq, gDk, gDv, bh, s, DH, scale, heads);
+                    gQ, gK, gV, gO, gDo, gLse, gDq, gDk, gDv, bh, s, dh, scale, heads);
             TensorOpsGPU.synchronizeStream();
             float[] gotDq = new float[n];
             float[] gotDk = new float[n];
@@ -173,15 +199,15 @@ class FlashAttnFp16ParityTest {
     }
 
     private static void cpuForward(
-            float[] q, float[] k, float[] v, float[] o, float[] lse, int bh, int s, float scale) {
+            float[] q, float[] k, float[] v, float[] o, float[] lse, int bh, int s, int dh, float scale) {
         for (int b = 0; b < bh; b++) {
             for (int i = 0; i < s; i++) {
                 float max = Float.NEGATIVE_INFINITY;
                 float[] scores = new float[s];
                 for (int j = 0; j <= i; j++) {
                     float dot = 0f;
-                    for (int d = 0; d < DH; d++) {
-                        dot += q[(b * s + i) * DH + d] * k[(b * s + j) * DH + d];
+                    for (int d = 0; d < dh; d++) {
+                        dot += q[(b * s + i) * dh + d] * k[(b * s + j) * dh + d];
                     }
                     scores[j] = dot * scale;
                     max = Math.max(max, scores[j]);
@@ -193,12 +219,12 @@ class FlashAttnFp16ParityTest {
                 }
                 float inv = 1f / sum;
                 lse[b * s + i] = max + (float) Math.log(sum);
-                for (int d = 0; d < DH; d++) {
+                for (int d = 0; d < dh; d++) {
                     float acc = 0f;
                     for (int j = 0; j <= i; j++) {
-                        acc += scores[j] * inv * v[(b * s + j) * DH + d];
+                        acc += scores[j] * inv * v[(b * s + j) * dh + d];
                     }
-                    o[(b * s + i) * DH + d] = acc;
+                    o[(b * s + i) * dh + d] = acc;
                 }
             }
         }
@@ -216,28 +242,29 @@ class FlashAttnFp16ParityTest {
             float[] dV,
             int bh,
             int s,
+            int dh,
             float scale) {
         for (int b = 0; b < bh; b++) {
             for (int i = 0; i < s; i++) {
                 float di = 0f;
-                for (int d = 0; d < DH; d++) {
-                    di += dO[(b * s + i) * DH + d] * o[(b * s + i) * DH + d];
+                for (int d = 0; d < dh; d++) {
+                    di += dO[(b * s + i) * dh + d] * o[(b * s + i) * dh + d];
                 }
                 for (int j = 0; j <= i; j++) {
                     float dot = 0f;
-                    for (int t = 0; t < DH; t++) {
-                        dot += q[(b * s + i) * DH + t] * k[(b * s + j) * DH + t];
+                    for (int t = 0; t < dh; t++) {
+                        dot += q[(b * s + i) * dh + t] * k[(b * s + j) * dh + t];
                     }
                     float p = (float) Math.exp(dot * scale - lse[b * s + i]);
                     float dp = 0f;
-                    for (int t = 0; t < DH; t++) {
-                        dp += dO[(b * s + i) * DH + t] * v[(b * s + j) * DH + t];
+                    for (int t = 0; t < dh; t++) {
+                        dp += dO[(b * s + i) * dh + t] * v[(b * s + j) * dh + t];
                     }
                     float ds = p * (dp - di) * scale;
-                    for (int t = 0; t < DH; t++) {
-                        dQ[(b * s + i) * DH + t] += ds * k[(b * s + j) * DH + t];
-                        dK[(b * s + j) * DH + t] += ds * q[(b * s + i) * DH + t];
-                        dV[(b * s + j) * DH + t] += p * dO[(b * s + i) * DH + t];
+                    for (int t = 0; t < dh; t++) {
+                        dQ[(b * s + i) * dh + t] += ds * k[(b * s + j) * dh + t];
+                        dK[(b * s + j) * dh + t] += ds * q[(b * s + i) * dh + t];
+                        dV[(b * s + j) * dh + t] += p * dO[(b * s + i) * dh + t];
                     }
                 }
             }

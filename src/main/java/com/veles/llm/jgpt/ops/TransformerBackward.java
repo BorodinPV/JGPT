@@ -1082,7 +1082,7 @@ public final class TransformerBackward {
                 ws.getWv().copyFrom(Wv.internalBuffer(), 0, dModelSq);
                 ws.getWo().copyFrom(Wo.internalBuffer(), 0, dModelSq);
             }
-            boolean useFlash = TensorOpsGPU.FLASH_ATTENTION && dHead == 16;
+            boolean useFlash = TensorOpsGPU.flashAttentionSupportsHeadDim(dHead);
             boolean tryHalfFaBwd =
                     useFlash && TensorOpsGPU.cudnnSdpaAvailable() && cache.isFp16ActivationStorage();
             if (!tryHalfFaBwd) {

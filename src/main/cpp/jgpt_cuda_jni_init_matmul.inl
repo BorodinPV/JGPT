@@ -735,9 +735,9 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_decoderGraphPrewarmD
     const int bAttn = batch * numHeads;
     jgpt_cuda_ensure_stream();
     jgpt_cuda_graph_prewarm_qkv_ffn_strided_and_wo(rows, dModel, dIntermediate);
-    const bool flash = useFlash != 0 && dHead == 16;
+    const bool flash = useFlash != 0;
     if (flash) {
-        jgpt_cuda_graph_prewarm_flash_attn(batch, numHeads, seqLen);
+        jgpt_cuda_graph_prewarm_flash_attn(batch, numHeads, seqLen, dHead);
     } else {
         jgpt_cuda_graph_prewarm_sdpa_aux_and_cublas(bAttn, seqLen, dHead, dHead);
     }

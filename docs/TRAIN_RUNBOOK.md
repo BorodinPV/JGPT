@@ -6,7 +6,13 @@
 
 Скрипты лежат в `scripts/linux/` и `scripts/windows/` ([карта](../scripts/README.md)). Поток 37L SFT: [data-flow-37L-sft.puml](data-flow-37L-sft.puml).
 
-**28L-wide (основной путь, ~134M):** pretrain на `.txt` → SFT → чат. Геометрия `d_model=512`, 32 головы (`d_head=16`), 28 слоёв, seq 1024, BPE 16k без lowercasing и с `<user>`/`<assistant>`. Полный CE по словарю, документы упакованы через `<eos>`, val по документам, dropout 0.1. Чекпоинты **не** пересекаются с 37L и с 20L.
+**12L-768 (текущий pretrain, ~139M):** `d_model=768`, 12 голов (`d_head=64`), 12 слоёв, seq 1024, тот же BPE 16k. Полный CE, упаковка через `<eos>`, val по документам, dropout 0.1. Чекпоинты **не** пересекаются с 28L / 37L / 20L. Боевой чат пока 28L-wide SFT.
+
+```powershell
+.\scripts\windows\jgpt-train-12L-768.cmd --no-build        # ~3.7 с/шаг, 5 эпох; checkpoints\wide_12L_768_16k_1024
+```
+
+**28L-wide (готовый SFT, ~134M):** pretrain на `.txt` → SFT → чат. Геометрия `d_model=512`, 32 головы (`d_head=16`), 28 слоёв, seq 1024, BPE 16k без lowercasing и с `<user>`/`<assistant>`. Полный CE по словарю, документы упакованы через `<eos>`, val по документам, dropout 0.1. Чекпоинты **не** пересекаются с 37L и с 20L.
 
 ```powershell
 .\scripts\windows\jgpt-train-28L-wide.cmd --no-build        # ~1.3 ч/эпоха, 10 эпох; checkpoints\wide_28L_16k_1024
@@ -245,8 +251,9 @@ Eval и генерация — всегда без dropout. AdamW weight decay �
 ```
 JGPT/
 ├── env/
-│   ├── 28L-wide-pretrain.env   ← основной pretrain (full CE, dropout, packing)
-│   ├── 28L-wide-sft.env        ← SFT после него
+│   ├── 12L-768-pretrain.env    ← текущий pretrain (d=768, d_head=64, full CE)
+│   ├── 28L-wide-pretrain.env   ← 28L-wide pretrain
+│   ├── 28L-wide-sft.env        ← SFT после 28L-wide
 │   ├── 20L-wide-*.env, 37L-*.env
 │   └── 00…04-*.env             ← цепочка jgpt-smart.sh
 ├── state/
@@ -260,13 +267,14 @@ JGPT/
 │   ├── sft-filter-short.py, fetch-ru-pretrain.py, …
 │   └── README.md
 ├── src/main/java/com/veles/llm/jgpt/gui/ ← JavaFX GUI (собирается jgpt-gui.cmd в target/gui-classes)
-├── data/books/pretrain_txt/    ← корпус 28L-wide (ruwiki + классика)
-├── data/sft/raw/ → data/sft/short/ ← .jsonl для SFT
+├── data/books/pretrain_txt/    ← корпус 12L-768 / 28L-wide (ruwiki + классика)
+├── data/sft/raw/ → data/sft/clean/ ← .jsonl для SFT
 ├── checkpoints/tokenizer_wide_16k.bin
-├── checkpoints/wide_28L_16k_1024/ ← 28L-wide pretrain (checkpoint_*/model_*/tokenizer_*)
+├── checkpoints/wide_12L_768_16k_1024/ ← 12L-768 pretrain
+├── checkpoints/wide_28L_16k_1024/ ← 28L-wide pretrain
 ├── checkpoints/wide_28L_sft/   ← 28L-wide SFT
 ├── checkpoints/*_prev_backup/  ← архив после --fresh
 ├── docs/dashboard.html         ← старый веб-дашборд (state/stats.json)
-├── training_28L_wide.log, training_28L_wide_sft.log
+├── training_12L_768.log, training_28L_wide.log, training_28L_wide_sft.log
 └── training_allbooks.log, training_sft_37L.log ← старые пути
 ```

@@ -9,6 +9,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added / Добавлено
+- 12L-768 from-scratch pretrain (`env/12L-768-pretrain.env`, `jgpt-train-12L-768`): GPT-2-small-like geometry (~139M, d=768, 12 heads / d_head=64, SwiGLU 3072), same 16k tokenizer as 28L-wide.
+  - Претрейн 12L-768 с нуля: шире и короче 28L, голова 64, тот же токенизатор.
+- cuDNN FlashAttention accepts runtime `d_head` 8..256 (multiple of 8); WMMA custom kernels remain `d_head=16` only.
+  - cuDNN FA больше не требует `d_head=16`; без cuDNN по-прежнему только 16.
+- Optional 28L SFT stages: short factual Q&A (`sft-make-facts.py`) and clean+facts mix (`sft-make-mix.py`) with their own checkpoint dirs.
+  - Доп. стадии 28L SFT: короткие факты и смесь с clean, отдельные каталоги чекпоинтов.
+
 - JavaFX desktop GUI (`scripts/windows/jgpt-gui.cmd`, package `com.veles.llm.jgpt.gui`): start/stop training, live loss/perplexity charts from `state/stats.json`, filtered log tail, checkpoint browser, in-process chat with any `model_*.bin`. Replaces the python-served `docs/dashboard.html` (kept, still works).
   - Десктопный GUI на JavaFX: обучение, графики, лог, чекпоинты, чат. Старый HTML-дашборд сохранён.
 - GPU dropout on residual branches and embeddings (`JGPT_DROPOUT`, off by default): deterministic per-step/per-layer masks, no mask storage; decoder-layer CUDA Graph is disabled while active.

@@ -210,11 +210,40 @@ def first_pair(obj: dict) -> tuple[str, str, int] | None:
     return user, out, prio
 
 
-def norm_ws(text: str) -> str:
+def norm_ws(text: str, *, keep_breaks: bool = False) -> str:
     t = unicodedata.normalize("NFC", text).replace("\u00a0", " ")
-    t = WS.sub(" ", t).strip()
+    if keep_breaks:
+        t = t.replace("\r\n", "\n").replace("\r", "\n")
+        t = re.sub(r"[ \t]+", " ", t)
+        t = re.sub(r"\n{3,}", "\n\n", t)
+        t = re.sub(r" *\n *", "\n", t).strip()
+    else:
+        t = WS.sub(" ", t).strip()
     t = re.sub(r"\s+([,.!?;:])", r"\1", t)
     return t
+
+
+def strip_markup(text: str) -> str:
+    t = text.replace("\r\n", "\n").replace("\r", "\n")
+    t = re.sub(r"^#{1,6}\s*", "", t, flags=re.M)
+    t = t.replace("**", "").replace("__", "").replace("`", "")
+    t = re.sub(r"^\s*[-*]\s+", "", t, flags=re.M)
+    return t
+
+
+def clip_answer(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    chunk = text[:limit]
+    cut = -1
+    for sep in ("\n\n", "\n", ". ", "! ", "? "):
+        i = chunk.rfind(sep)
+        if i >= int(limit * 0.55):
+            cut = i + (0 if sep == "\n\n" or sep == "\n" else 1)
+            break
+    if cut < 0:
+        return chunk.rstrip()
+    return chunk[:cut].rstrip()
 
 
 def cyr_ratio(text: str) -> float:
@@ -230,7 +259,7 @@ def user_key(text: str) -> str:
     return WS.sub(" ", t).strip()
 
 
-def reject(user: str, asst: str) -> str | None:
+def reject(user: str, asst: str, *, max_newlines: int = 6, max_numbered: int = 4) -> str | None:
     if CHAR_CARD.search(user) or CHAR_CARD.search(asst):
         return "role"
     if META_TASK.search(user):
@@ -243,11 +272,11 @@ def reject(user: str, asst: str) -> str | None:
         return "code"
     if MD_HEAD.search(asst) or asst.count("**") >= 4 or asst.count("###") >= 1:
         return "markdown"
-    if NUMBERED.search(asst) and len(NUMBERED.findall(asst)) >= 4:
+    if NUMBERED.search(asst) and len(NUMBERED.findall(asst)) >= max_numbered:
         return "list"
     if MULTI_PUNCT.search(asst):
         return "punct"
-    if asst.count("\n") >= 6:
+    if asst.count("\n") >= max_newlines:
         return "newlines"
     if cyr_ratio(asst) < 0.72 or cyr_ratio(user) < 0.45:
         return "lang"
@@ -292,6 +321,9 @@ def collect_source(
     max_a: int,
     min_u: int,
     max_u: int,
+    keep_breaks: bool = False,
+    max_newlines: int = 6,
+    max_numbered: int = 4,
 ) -> tuple[list[tuple[int, str, str]], Counter[str]]:
     reasons: Counter[str] = Counter()
     kept: list[tuple[int, str, str]] = []
@@ -313,17 +345,105 @@ def collect_source(
                 reasons["parse"] += 1
                 continue
             user, asst, prio = parsed
-            user, asst = norm_ws(user), norm_ws(asst)
+            user, asst = norm_ws(user, keep_breaks=keep_breaks), norm_ws(asst, keep_breaks=keep_breaks)
             if not keep_len(user, asst, min_a=min_a, max_a=max_a, min_u=min_u, max_u=max_u):
                 reasons["length"] += 1
                 continue
-            why = reject(user, asst)
+            why = reject(user, asst, max_newlines=max_newlines, max_numbered=max_numbered)
             if why:
                 reasons[why] += 1
                 continue
             kept.append((prio, user, asst))
             reasons["kept"] += 1
     return kept, reasons
+
+
+def write_grandmaster_slice(
+    src: Path,
+    dst: Path,
+    *,
+    cap: int,
+    rng: random.Random,
+    max_a: int,
+    min_a: int,
+    max_u: int,
+    min_u: int,
+    max_newlines: int,
+    max_numbered: int,
+) -> int:
+    path = src / "grandmaster_pro_max_ru.jsonl"
+    if not path.is_file():
+        print(f"ERROR: missing {path}", file=sys.stderr)
+        return 1
+    out_name = "grandmaster_pro_max_ru.jsonl"
+    seen: set[str] = set()
+    if dst.is_dir():
+        for existing in dst.glob("*.jsonl"):
+            if existing.name == out_name:
+                continue
+            for line in existing.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                msgs = obj.get("messages") if isinstance(obj, dict) else None
+                if not isinstance(msgs, list):
+                    continue
+                for m in msgs:
+                    if isinstance(m, dict) and m.get("role") == "user":
+                        key = user_key(str(m.get("content") or ""))
+                        if key:
+                            seen.add(key)
+                        break
+    kept: list[tuple[str, str]] = []
+    reasons: Counter[str] = Counter()
+    with path.open(encoding="utf-8") as inf:
+        for line in inf:
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except json.JSONDecodeError:
+                reasons["json"] += 1
+                continue
+            if not isinstance(obj, dict):
+                reasons["json"] += 1
+                continue
+            parsed = first_pair(obj)
+            if parsed is None:
+                reasons["parse"] += 1
+                continue
+            user, asst, _prio = parsed
+            asst = clip_answer(strip_markup(asst), max_a)
+            user = strip_markup(user)
+            user, asst = norm_ws(user, keep_breaks=True), norm_ws(asst, keep_breaks=True)
+            if not keep_len(user, asst, min_a=min_a, max_a=max_a, min_u=min_u, max_u=max_u):
+                reasons["length"] += 1
+                continue
+            why = reject(user, asst, max_newlines=max_newlines, max_numbered=max_numbered)
+            if why:
+                reasons[why] += 1
+                continue
+            key = user_key(user)
+            if not key or key in seen:
+                reasons["dup"] += 1
+                continue
+            seen.add(key)
+            kept.append((user, asst))
+            reasons["kept"] += 1
+    rng.shuffle(kept)
+    chosen = kept[:cap]
+    write_jsonl(dst / out_name, chosen)
+    print(
+        f"{out_name}: kept={reasons['kept']} written={len(chosen)} cap={cap} drop={dict(reasons)}"
+    )
+    if not chosen:
+        print("ERROR: grandmaster slice is empty", file=sys.stderr)
+        return 1
+    return 0
 
 
 def main() -> int:
@@ -336,7 +456,21 @@ def main() -> int:
     ap.add_argument("--min-user", type=int, default=8)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--no-seed-dialogs", action="store_true")
+    ap.add_argument("--keep-breaks", action="store_true")
+    ap.add_argument("--max-newlines", type=int, default=6)
+    ap.add_argument("--max-numbered", type=int, default=4)
+    ap.add_argument("--cap", action="append", default=[], help="stem=N, overrides SOURCE_CAPS")
+    ap.add_argument("--grandmaster-cap", type=int, default=0, help="also write a markdown-stripped slice")
+    ap.add_argument("--only-grandmaster", action="store_true")
     args = ap.parse_args()
+    caps = dict(SOURCE_CAPS)
+    for item in args.cap:
+        stem, _, raw_n = item.partition("=")
+        stem = stem.strip()
+        if not stem or not raw_n.strip().isdigit():
+            print(f"ERROR: --cap expects stem=N, got {item!r}", file=sys.stderr)
+            return 1
+        caps[stem] = int(raw_n)
 
     src = args.src if args.src.is_absolute() else ROOT / args.src
     dst = args.dst if args.dst.is_absolute() else ROOT / args.dst
@@ -351,6 +485,22 @@ def main() -> int:
 
     rng = random.Random(args.seed)
     dst.mkdir(parents=True, exist_ok=True)
+    if args.only_grandmaster:
+        if args.grandmaster_cap < 1:
+            print("ERROR: --only-grandmaster needs --grandmaster-cap N", file=sys.stderr)
+            return 1
+        return write_grandmaster_slice(
+            src,
+            dst,
+            cap=args.grandmaster_cap,
+            rng=rng,
+            max_a=args.max_assistant,
+            min_a=args.min_assistant,
+            max_u=args.max_user,
+            min_u=args.min_user,
+            max_newlines=args.max_newlines,
+            max_numbered=args.max_numbered,
+        )
     seen: set[str] = set()
     total_written = 0
     manifest: list[str] = []
@@ -379,10 +529,13 @@ def main() -> int:
             max_a=args.max_assistant,
             min_u=args.min_user,
             max_u=args.max_user,
+            keep_breaks=args.keep_breaks,
+            max_newlines=args.max_newlines,
+            max_numbered=args.max_numbered,
         )
         rng.shuffle(rows)
         rows.sort(key=lambda x: -x[0])
-        cap = SOURCE_CAPS.get(path.stem, 400)
+        cap = caps.get(path.stem, 400)
         uniq: list[tuple[str, str]] = []
         dups = 0
         n_ok = 0

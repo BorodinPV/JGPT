@@ -364,4 +364,61 @@ final class TensorOpsGpuDeviceFusedLayout {
                 outer,
                 lastDim);
     }
+
+    static void rmsNormBackwardResidualGpuDevice(
+            GpuFloatBuffer gOut,
+            GpuFloatBuffer x,
+            GpuFloatBuffer gamma,
+            float eps,
+            GpuFloatBuffer gX,
+            GpuFloatBuffer gGamma,
+            GpuFloatBuffer residualAdd,
+            int outer,
+            int lastDim) {
+        if (outer <= 0 || lastDim <= 0) {
+            throw new IllegalArgumentException("outer and lastDim must be positive");
+        }
+        long plane = (long) outer * lastDim;
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(gOut, "gOut"), plane, "gOut");
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(x, "x"), plane, "x");
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(gamma, "gamma"), lastDim, "gamma");
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(gX, "gX"), plane, "gX");
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(gGamma, "gGamma"), lastDim, "gGamma");
+        TensorOpsGpuBufferChecks.requireMinFloats(
+                TensorOpsGpuBufferChecks.requireGpu(residualAdd, "residualAdd"), plane, "residualAdd");
+        TensorOpsGPU.rmsNormBackwardResidualGPUDevice(
+                gOut.devicePointer(),
+                x.devicePointer(),
+                gamma.devicePointer(),
+                eps,
+                gX.devicePointer(),
+                gGamma.devicePointer(),
+                residualAdd.devicePointer(),
+                outer,
+                lastDim);
+    }
+
+    static void swigluActGpuDevice(GpuFloatBuffer h1, GpuFloatBuffer gate, GpuFloatBuffer hAct, int n) {
+        if (n <= 0) {
+            throw new IllegalArgumentException("n must be positive");
+        }
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(h1, "h1"), n, "h1");
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(gate, "gate"), n, "gate");
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(hAct, "hAct"), n, "hAct");
+        TensorOpsGPU.swigluActGPUDevice(h1.devicePointer(), gate.devicePointer(), hAct.devicePointer(), n);
+    }
+
+    static void swigluBackwardGpuDevice(
+            GpuFloatBuffer dHact, GpuFloatBuffer h1, GpuFloatBuffer gate, GpuFloatBuffer dH1, GpuFloatBuffer dGate, int n) {
+        if (n <= 0) {
+            throw new IllegalArgumentException("n must be positive");
+        }
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(dHact, "dHact"), n, "dHact");
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(h1, "h1"), n, "h1");
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(gate, "gate"), n, "gate");
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(dH1, "dH1"), n, "dH1");
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(dGate, "dGate"), n, "dGate");
+        TensorOpsGPU.swigluBackwardGPUDevice(
+                dHact.devicePointer(), h1.devicePointer(), gate.devicePointer(), dH1.devicePointer(), dGate.devicePointer(), n);
+    }
 }

@@ -90,6 +90,15 @@ public final class BlockActivationCacheDevice implements AutoCloseable {
     private boolean storageFp16;
 
     /**
+     * Gradient checkpointing: в этом кэше живёт только {@link SlotId#X_IN}. Остальные слоты не выделяются,
+     * {@link #copySlotFromDeviceFloat} для них — no-op. Полный кэш на время backward — отдельный scratch.
+     */
+    private boolean inputsOnly;
+
+    /** Фактически выделен только вход (после {@link #ensure} в режиме {@link #inputsOnly}). */
+    private boolean allocatedInputsOnly;
+
+    /**
      * Только SDPA attention probs (FP16-слоты): указатель участвует в CUDA Graph декодера — не перевыделять из путей
      * {@link #copySlotFromHostFloat}/{@link #copySlotToHostFloat}.
      */
@@ -135,6 +144,16 @@ public final class BlockActivationCacheDevice implements AutoCloseable {
     /** Поколение буферов для инвалидации decoder CUDA graph при смене указателей на VRAM. */
     public long graphCaptureGeneration() {
         return graphCaptureGeneration;
+    }
+
+    /** Только вход слоя. Вызвать до {@link #ensure}; смена режима освобождает остальные слоты на следующем ensure. */
+    public void setInputsOnly(boolean inputsOnly) {
+        this.inputsOnly = inputsOnly;
+    }
+
+    /** {@code true}, если кэш не хранит Q/K/V/FFN — их пересчитает backward. */
+    public boolean inputsOnly() {
+        return inputsOnly;
     }
 
     /** Только диагностика decoder CUDA graph: строка с cacheGen и ключевыми device pointer'ами слота. */
@@ -232,6 +251,9 @@ public final class BlockActivationCacheDevice implements AutoCloseable {
         if (n <= 0) {
             return;
         }
+        if (inputsOnly && id != SlotId.X_IN) {
+            return;
+        }
         if (storageFp16 && !isAlwaysFloat32(id)) {
             TensorOpsGPU.convertFloatDeviceToHalfDevice(src.devicePointer(), requireHalf(id).devicePointer(), n);
         } else {
@@ -256,6 +278,9 @@ public final class BlockActivationCacheDevice implements AutoCloseable {
         Objects.requireNonNull(id, "id");
         Objects.requireNonNull(src, "src");
         if (n <= 0) {
+            return;
+        }
+        if (inputsOnly && id != SlotId.X_IN) {
             return;
         }
         if (storageFp16 && !isAlwaysFloat32(id)) {
@@ -414,6 +439,13 @@ public final class BlockActivationCacheDevice implements AutoCloseable {
      * Выделяет или переиспользует буферы под текущий forward (FP32 или FP16 на device по env).
      */
     public void ensure(int batch, int seqLen, int dModel, int numHeads, int dIntermediate) {
+        if (inputsOnly) {
+            ensureInputsOnly(batch, seqLen, dModel, numHeads, dIntermediate);
+            return;
+        }
+        if (allocatedInputsOnly) {
+            closeBuffersHard();
+        }
         if (batch == cachedBatch
                 && seqLen == cachedSeqLen
                 && dModel == cachedDModel
@@ -546,6 +578,43 @@ public final class BlockActivationCacheDevice implements AutoCloseable {
         }
         ensureFlashBuffers(flash, lseFlat, headFlat);
 
+        cachedBatch = batch;
+        cachedSeqLen = seqLen;
+        cachedDModel = dModel;
+        cachedNumHeads = numHeads;
+        cachedDInt = dIntermediate;
+        bumpGraphCaptureGeneration();
+    }
+
+    /**
+     * Один слот {@link SlotId#X_IN}. Полные буферы слоя не занимают VRAM: backward пересчитает их в scratch.
+     */
+    private void ensureInputsOnly(int batch, int seqLen, int dModel, int numHeads, int dIntermediate) {
+        long rows = mulExact("batch*seqLen", (long) batch, (long) seqLen);
+        long plane = mulExact("batch*seqLen*dModel", rows, (long) dModel);
+        boolean wantFp16 = activationCacheFp16StorageFromEnv();
+        boolean reuse =
+                allocatedInputsOnly
+                        && storageFp16 == wantFp16
+                        && dModel == cachedDModel
+                        && (wantFp16
+                                ? hxIn != null && !hxIn.isClosed() && hxIn.numHalfs() >= plane
+                                : xIn != null && !xIn.isClosed() && xIn.numFloats() >= plane);
+        if (reuse) {
+            cachedBatch = batch;
+            cachedSeqLen = seqLen;
+            cachedNumHeads = numHeads;
+            cachedDInt = dIntermediate;
+            return;
+        }
+        closeBuffersHard();
+        storageFp16 = wantFp16;
+        if (wantFp16) {
+            hxIn = GpuHalfBuffer.allocate(plane);
+        } else {
+            xIn = GpuFloatBuffer.allocate(plane);
+        }
+        allocatedInputsOnly = true;
         cachedBatch = batch;
         cachedSeqLen = seqLen;
         cachedDModel = dModel;
@@ -1295,6 +1364,7 @@ public final class BlockActivationCacheDevice implements AutoCloseable {
         cachedNumHeads = -1;
         cachedDInt = -1;
         storageFp16 = false;
+        allocatedInputsOnly = false;
         bumpGraphCaptureGeneration();
     }
 

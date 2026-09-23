@@ -41,10 +41,16 @@ final class GptDecoderBackward {
             TensorOps.GpuFfnResidentBuffers ffnResident =
                     m.gpuDecoderLayer != null ? m.gpuDecoderLayer[layer].ffnBuffers() : null;
             // Тот же слой → тот же dropout-seed, что был в forward этого микробатча.
+            // Пересчёт (если включён) идёт до setCurrentLayer в backward: внутри него seed не сбрасывается.
+            BlockActivationCacheDevice layerCache = m.blockCachesDevice[layer];
+            if (m.activationCheckpointScratch != null) {
+                GptDecoderStackRunner.recomputeDecoderLayerFromSavedInput(m, layer, batch, seqLen, m.lastMask);
+                layerCache = m.activationCheckpointScratch;
+            }
             GpuDropout.setCurrentLayer(layer);
             TransformerBackward.transformerBlockBackwardGpuDevice(
                     gradCur,
-                    m.blockCachesDevice[layer],
+                    layerCache,
                     blk.getWq(),
                     blk.getWk(),
                     blk.getWv(),

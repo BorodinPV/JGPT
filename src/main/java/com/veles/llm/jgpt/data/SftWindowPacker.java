@@ -5,9 +5,10 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * Упаковка SFT-диалогов в окна {@code maxSeqLen+1}: несколько коротких примеров в одно окно,
- * без разрезания диалога посередине. Цель позиции {@code i} — токен {@code i+1}, либо {@code -1}
- * (промпт / pad), чтобы CE его игнорировал.
+ * Упаковка SFT-диалогов в окна {@code maxSeqLen+1}: несколько коротких примеров в одно окно.
+ * Пример длиннее окна пропускается: резать хвост здесь нельзя, длинный диалог уже разложен
+ * {@link SftExampleEncoder#encodeFitting} по репликам. Цель позиции {@code i} — токен {@code i+1},
+ * либо {@code -1} (промпт / pad), чтобы CE его игнорировал.
  */
 public final class SftWindowPacker {
 
@@ -33,10 +34,7 @@ public final class SftWindowPacker {
             }
             SftExampleEncoder.Encoded ex = raw;
             if (ex.tokens.length > winLen) {
-                ex = SftExampleEncoder.truncateTail(ex, winLen);
-                if (ex == null) {
-                    continue;
-                }
+                continue;
             }
             if (acc > 0 && acc + ex.tokens.length > winLen) {
                 out.add(flush(accTok, accSup, acc, winLen, maxSeqLen, padId));
@@ -79,10 +77,7 @@ public final class SftWindowPacker {
             }
             SftExampleEncoder.Encoded ex = raw;
             if (ex.tokens.length > winLen) {
-                ex = SftExampleEncoder.truncateTail(ex, winLen);
-                if (ex == null) {
-                    continue;
-                }
+                continue;
             }
             int[] accTok = new int[winLen];
             boolean[] accSup = new boolean[winLen];

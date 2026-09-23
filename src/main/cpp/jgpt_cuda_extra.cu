@@ -108,3 +108,117 @@ extern "C" {
 #ifdef __cplusplus
 }
 #endif
+
+/* Стабильный device step-seed для dropout внутри CUDA graph: pointer запекается, значение — memcpy каждый шаг. */
+static unsigned long long* g_dropout_step_seed_dev = nullptr;
+static unsigned long long* g_dropout_step_seed_pin = nullptr;
+static std::mutex g_dropout_step_seed_mu;
+
+static bool dropout_step_seed_ensure() {
+    std::lock_guard<std::mutex> lock(g_dropout_step_seed_mu);
+    if (g_dropout_step_seed_dev != nullptr && g_dropout_step_seed_pin != nullptr) {
+        return true;
+    }
+    if (g_dropout_step_seed_dev == nullptr) {
+        void* p = nullptr;
+        cudaError_t err = cudaMalloc(&p, sizeof(unsigned long long));
+        if (err != cudaSuccess) {
+            fprintf(stderr, "dropout step-seed cudaMalloc: %s\n", cudaGetErrorString(err));
+            return false;
+        }
+        g_dropout_step_seed_dev = static_cast<unsigned long long*>(p);
+    }
+    if (g_dropout_step_seed_pin == nullptr) {
+        void* p = nullptr;
+        cudaError_t err = cudaMallocHost(&p, sizeof(unsigned long long));
+        if (err != cudaSuccess) {
+            fprintf(stderr, "dropout step-seed cudaMallocHost: %s\n", cudaGetErrorString(err));
+            return false;
+        }
+        g_dropout_step_seed_pin = static_cast<unsigned long long*>(p);
+        *g_dropout_step_seed_pin = 0ULL;
+    }
+    return true;
+}
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_uploadDropoutStepSeedGPU(
+        JNIEnv* env, jclass clazz, jlong stepSeed) {
+    (void) env;
+    (void) clazz;
+    if (!dropout_step_seed_ensure()) {
+        return;
+    }
+    *g_dropout_step_seed_pin = (unsigned long long) stepSeed;
+    CUDA_CHECK_X(cudaMemcpyAsync(
+            g_dropout_step_seed_dev,
+            g_dropout_step_seed_pin,
+            sizeof(unsigned long long),
+            cudaMemcpyHostToDevice,
+            kTensorCudaStream));
+}
+
+JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_dropoutGPUDeviceFromStepSeed(
+        JNIEnv* env, jclass clazz, jlong dSrc, jlong dDst, jint n, jfloat p, jint layer, jint site) {
+    (void) env;
+    (void) clazz;
+    if (dSrc == 0 || dDst == 0 || n <= 0) {
+        return;
+    }
+    if (p <= 0.f) {
+        if (dSrc == dDst) {
+            return;
+        }
+        const float* src = reinterpret_cast<const float*>(static_cast<uintptr_t>(dSrc));
+        float* dst = reinterpret_cast<float*>(static_cast<uintptr_t>(dDst));
+        CUDA_CHECK_X(cudaMemcpyAsync(
+                dst, src, (size_t) n * sizeof(float), cudaMemcpyDeviceToDevice, kTensorCudaStream));
+        return;
+    }
+    if (p >= 1.f) {
+        float* dst = reinterpret_cast<float*>(static_cast<uintptr_t>(dDst));
+        CUDA_CHECK_X(cudaMemsetAsync(dst, 0, (size_t) n * sizeof(float), kTensorCudaStream));
+        return;
+    }
+    if (!dropout_step_seed_ensure()) {
+        return;
+    }
+    const float* src = reinterpret_cast<const float*>(static_cast<uintptr_t>(dSrc));
+    float* dst = reinterpret_cast<float*>(static_cast<uintptr_t>(dDst));
+    int threads = jgpt_cuda_get_optimal_block_size();
+    int blocks = (n + threads - 1) / threads;
+    dropout_kernel_from_step_seed<<<blocks, threads, 0, kTensorCudaStream>>>(
+            src, dst, n, p, g_dropout_step_seed_dev, (int) layer, (int) site);
+    JGPT_KERNEL_LAUNCH_CHECK();
+}
+
+JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_residualDropoutAddFromStepSeedGPUDevice(
+        JNIEnv* env, jclass clazz, jlong dDst, jlong dResidual, jlong dBranch, jint n, jfloat p, jint layer, jint site,
+        jboolean writeBranch) {
+    (void) env;
+    (void) clazz;
+    if (dDst == 0 || dResidual == 0 || dBranch == 0 || n <= 0) {
+        return;
+    }
+    if (p <= 0.f || p >= 1.f) {
+        return;
+    }
+    if (!dropout_step_seed_ensure()) {
+        return;
+    }
+    float* dst = reinterpret_cast<float*>(static_cast<uintptr_t>(dDst));
+    const float* residual = reinterpret_cast<const float*>(static_cast<uintptr_t>(dResidual));
+    float* branch = reinterpret_cast<float*>(static_cast<uintptr_t>(dBranch));
+    int threads = jgpt_cuda_get_optimal_block_size();
+    int blocks = (n + threads - 1) / threads;
+    residual_dropout_add_from_step_seed_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(
+            dst, residual, branch, n, p, g_dropout_step_seed_dev, (int) layer, (int) site, writeBranch == JNI_TRUE ? 1 : 0);
+    JGPT_KERNEL_LAUNCH_CHECK();
+}
+
+#ifdef __cplusplus
+}
+#endif

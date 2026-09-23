@@ -518,6 +518,25 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_GpuIntBuffer_nativeFree(JNIEnv* e
     cudaFree(reinterpret_cast<void*>(static_cast<uintptr_t>(ptr)));
 }
 
+JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_GpuIntBuffer_nativeCopyHtoDPinnedAsync(
+    JNIEnv* env, jclass clazz, jlong devicePtr, jlong hostPtr, jint len) {
+    (void) env;
+    (void) clazz;
+    if (devicePtr == 0 || hostPtr == 0 || len <= 0) {
+        return;
+    }
+    jgpt_cuda_ensure_stream();
+    cudaError_t e = cudaMemcpyAsync(
+            reinterpret_cast<void*>(static_cast<uintptr_t>(devicePtr)),
+            reinterpret_cast<void*>(static_cast<uintptr_t>(hostPtr)),
+            static_cast<size_t>(len) * sizeof(int),
+            cudaMemcpyHostToDevice,
+            kTensorCudaStream);
+    if (e != cudaSuccess) {
+        fprintf(stderr, "GpuIntBuffer.nativeCopyHtoDPinnedAsync: %s\n", cudaGetErrorString(e));
+    }
+}
+
 JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_GpuIntBuffer_nativeCopyHtoD(
     JNIEnv* env, jclass clazz, jlong devicePtr, jintArray src, jint offset, jint length) {
     (void) clazz;

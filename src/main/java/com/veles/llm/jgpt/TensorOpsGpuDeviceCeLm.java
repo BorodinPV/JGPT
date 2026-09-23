@@ -108,6 +108,37 @@ final class TensorOpsGpuDeviceCeLm {
                 fp16);
     }
 
+    static void crossEntropySoftmaxGradLossGpuDeviceTargetsDeviceAccumulate(
+            GpuFloatBuffer logits,
+            GpuIntBuffer targets,
+            GpuFloatBuffer grad,
+            int batch,
+            int seqLen,
+            int vocab,
+            float gradScale,
+            boolean fp16) {
+        if (batch <= 0 || seqLen <= 0 || vocab <= 0) {
+            throw new IllegalArgumentException("batch, seqLen, vocab must be positive");
+        }
+        long rows = (long) batch * seqLen;
+        long need = rows * vocab;
+        TensorOpsGpuBufferChecks.requireJniFlatElementCount(MSG_CE_LOGITS_GRAD, need);
+        TensorOpsGpuBufferChecks.requireJniFlatElementCount(MSG_CE_TARGETS_ROWS, rows);
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(logits, NAME_LOGITS), need, NAME_LOGITS);
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(grad, "grad"), need, "grad");
+        TensorOpsGpuBufferChecks.requireMinInts(
+                TensorOpsGpuBufferChecks.requireGpuInt(targets, NAME_TARGETS), rows, NAME_TARGETS);
+        TensorOpsGPU.crossEntropySoftmaxGradLossGPUDeviceTargetsDeviceAccumulate(
+                logits.devicePointer(),
+                targets.devicePointer(),
+                grad.devicePointer(),
+                batch,
+                seqLen,
+                vocab,
+                gradScale,
+                fp16);
+    }
+
     static void crossEntropySoftmaxGradLossGpuDeviceHostFloatTargetsAsync(
             GpuFloatBuffer logits,
             float[] targets,

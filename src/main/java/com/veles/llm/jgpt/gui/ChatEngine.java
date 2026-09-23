@@ -214,7 +214,7 @@ final class ChatEngine {
                 TensorOpsGPU.drainDeferredGpuBuffers();
             }
         }
-        return emitted.replaceAll("\\s{2,}", " ").trim();
+        return emitted;
     }
 
     /** {@code <bos>} + ({@code <user>} текст {@code <assistant>} текст …) как в SFT; без шаблона — просто продолжение. */

@@ -7,6 +7,10 @@
 | Способ | Команда |
 |--------|---------|
 | **12L-768 pretrain ~139M** (Windows) | `.\scripts\windows\jgpt-train-12L-768.cmd --no-build` |
+| **12L-768 SFT** (Windows) | `.\scripts\windows\jgpt-train-12L-768-sft.cmd --no-build` — после мягкой остановки претрейна; сид `model_best.bin`, каталог `checkpoints/wide_12L_768_sft` |
+| **12L-768 facts** (Windows) | `.\scripts\windows\jgpt-train-12L-768-sft-facts.cmd --no-build` — короткие факты поверх chat-SFT, каталог `checkpoints/wide_12L_768_sft_facts` |
+| **12L-768 core** (Windows) | `.\scripts\windows\jgpt-train-12L-768-sft-core.cmd --no-build` — повтор промахов чата, каталог `checkpoints/wide_12L_768_sft_core` |
+| **12L-768 wide** (Windows) | `.\scripts\windows\jgpt-train-12L-768-sft-wide.cmd --no-build` — ~35k диалогов (абзацы + 2500 grandmaster), каталог `checkpoints/wide_12L_768_sft_wide`. Чат — `model_best.bin` |
 | **28L-wide pretrain ~134M** (Windows) | `.\scripts\windows\jgpt-train-28L-wide.cmd --no-build` |
 | **28L-wide SFT** (Windows) | `.\scripts\windows\jgpt-train-28L-wide-sft.cmd --no-build` |
 | То же (Linux) | `./scripts/linux/jgpt-train-28L-wide.sh`, `./scripts/linux/jgpt-train-28L-wide-sft.sh` |
@@ -93,7 +97,7 @@ JGPT_FINETUNE=1 ./scripts/linux/jgpt-smart.sh 01-aggressive
 
 ## Resume, чекпоинты и остановка
 
-- Каталог — `JGPT_CHECKPOINT_SUBDIR` пресета (`checkpoints/wide_28L_16k_1024`, `checkpoints/wide_28L_sft`, у книг — `checkpoints/all_books`).
+- Каталог — `JGPT_CHECKPOINT_SUBDIR` пресета (`checkpoints/wide_12L_768_16k_1024`, `wide_12L_768_sft`, `wide_12L_768_sft_facts`, `wide_12L_768_sft_core`, `wide_12L_768_sft_wide`, `wide_28L_16k_1024`, `wide_28L_sft`, у книг — `checkpoints/all_books`).
 - Файлы: `checkpoint_<tag>.bin` (веса + Adam + позиция в эпохе + FP16 loss-scale, формат **v5**) и парные `model_<tag>.bin` / `tokenizer_<tag>.bin`. Теги: `final` (мягкая остановка / конец плана), `step_N` (каждые `JGPT_SAVE_EVERY_STEPS`, хранятся два последних), `epoch_N`, `best` (лучший val).
 - Запись атомарная (`.tmp` → rename): жёсткий обрыв не оставляет битого файла.
 - **Resume** — тот же скрипт без флагов: берётся чекпоинт с наибольшим `globalStep` среди всех тегов, веса — из парного `model_*.bin`. При обрыве теряется не больше `JGPT_SAVE_EVERY_STEPS` шагов.
@@ -112,7 +116,9 @@ JGPT_FINETUNE=1 ./scripts/linux/jgpt-smart.sh 01-aggressive
 | embedding (token + pos) | `JGPT_DROPOUT` | то же |
 | attention weights | 0 | на GPU-пути не реализован |
 
-Seed — функция шага, слоя и места (attn/FFN/embed), поэтому forward и backward видят одну маску. Пока dropout активен, CUDA Graph на слои декодера отключается (маска меняется каждый шаг). Eval и генерация всегда без dropout.
+Seed — функция шага, слоя и места (attn/FFN/embed), поэтому forward и backward видят одну маску. `stepSeed` лежит в device-буфере: CUDA Graph запекает указатель, не значение — training с dropout может идти графом. Eval и генерация всегда без dropout.
+
+`JGPT_ACTIVATION_CHECKPOINT=1` хранит на слой только вход и заново считает слой в backward тем же seed (маски совпадают). Полный кэш активаций один, а не по числу слоёв. На том же батче шаг длиннее примерно на один forward; выигрыш — свободная VRAM под больший микробатч.
 
 AdamW weight decay применяется только к тензорам ранга ≥ 2 (матрицы); gain'ы RMSNorm и прочие 1-D параметры не затухают.
 

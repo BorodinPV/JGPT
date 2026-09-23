@@ -562,6 +562,15 @@ public final class LLMConfig {
     }
 
     /**
+     * Пересчёт активаций слоя в backward: forward хранит только вход слоя, полный кэш один (scratch).
+     * Env {@code JGPT_ACTIVATION_CHECKPOINT=1} / prop {@code jgpt.activation.checkpoint}. По умолчанию выкл.
+     * Seed dropout не перезаписывается — маска совпадает с прямым проходом того же микробатча.
+     */
+    public static boolean activationCheckpointFromEnvOrProp() {
+        return readBoolEnvOrProp("JGPT_ACTIVATION_CHECKPOINT", "jgpt.activation.checkpoint");
+    }
+
+    /**
      * Подробные логи указателей decoder CUDA graph (перед capture/replay, сравнение с эталоном): env {@code
      * JGPT_DECODER_LAYER_CUDA_GRAPH_LOG=1} / prop {@code jgpt.decoder.layer.cudaGraph.log}.
      */

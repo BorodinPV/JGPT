@@ -4,10 +4,13 @@ import com.veles.llm.jgpt.GpuFloatBuffer;
 import com.veles.llm.jgpt.GpuIntBuffer;
 import com.veles.llm.jgpt.TensorOpsGPU;
 import com.veles.llm.jgpt.core.Tensor;
+import com.veles.llm.jgpt.cuda.CudaPinnedHost;
 import com.veles.llm.jgpt.util.DebugGpuTrain;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
+import java.nio.IntBuffer;
 import java.util.Objects;
 
 /** CE / sampled train loss и eval CE по логитам. */
@@ -234,6 +237,130 @@ final class LlmTrainerCrossEntropy {
         fillCeTargetsDeviceSanitized(t, target, nrows, vocabSize);
         float gradScaleOverTotal = ceFusedGradScaleOverTotal(t);
         TensorOpsGPU.crossEntropySoftmaxGradLossGpuDeviceTargetsDeviceAsync(
+                logitsGpu,
+                t.ceTargetsDevice,
+                gradGpu,
+                batch,
+                seqLen,
+                vocabSize,
+                gradScaleOverTotal,
+                t.fp16Matmul);
+    }
+
+    /** Full-vocab device CE в горячем цикле: окно accumulation, без per-micro sync. */
+    static boolean usesDeviceCeWindow(LLMTrainer t) {
+        return !t.config.usesSampledTrainLoss()
+                && t.config.deviceLogitsTrainStep
+                && t.model.hasDeviceLogitsBuffers();
+    }
+
+    static void freeCeTargetRing(LLMTrainer t) {
+        if (t.ceTargetHostPinned != null) {
+            for (long p : t.ceTargetHostPinned) {
+                if (p != 0L) {
+                    CudaPinnedHost.free(p);
+                }
+            }
+        }
+        t.ceTargetHostPinned = null;
+        t.ceTargetHostView = null;
+        t.ceTargetRingSlots = 0;
+        t.ceTargetRingRows = 0;
+    }
+
+    /**
+     * Кольцо pinned-целей длины {@code accumulationSteps}. Слот не перезаписывается, пока окно не синхронизировано.
+     * Рост буфера синхронизирует стрим: в полёте могут быть копии предыдущего размера.
+     */
+    static void ensureCeTargetRing(LLMTrainer t, int slots, int rows) {
+        if (slots < 1) {
+            slots = 1;
+        }
+        if (t.ceTargetHostView != null && t.ceTargetRingSlots == slots && t.ceTargetRingRows >= rows) {
+            return;
+        }
+        if (t.ceTargetHostView != null && TensorOpsGPU.isGpuAvailable()) {
+            TensorOpsGPU.synchronizeStream();
+        }
+        freeCeTargetRing(t);
+        long[] ptrs = new long[slots];
+        IntBuffer[] views = new IntBuffer[slots];
+        long bytes = (long) rows * 4L;
+        try {
+            for (int i = 0; i < slots; i++) {
+                long p = CudaPinnedHost.allocBytes(bytes);
+                if (p == 0L) {
+                    throw new IllegalStateException("cudaHostAlloc CE target ring failed, rows=" + rows);
+                }
+                ptrs[i] = p;
+                ByteBuffer raw = CudaPinnedHost.directBuffer(p, bytes);
+                if (raw == null) {
+                    throw new IllegalStateException("CE target ring direct buffer is null");
+                }
+                raw.clear();
+                raw.order(ByteOrder.nativeOrder());
+                views[i] = raw.asIntBuffer();
+            }
+        } catch (RuntimeException ex) {
+            for (long p : ptrs) {
+                if (p != 0L) {
+                    CudaPinnedHost.free(p);
+                }
+            }
+            throw ex;
+        }
+        t.ceTargetHostPinned = ptrs;
+        t.ceTargetHostView = views;
+        t.ceTargetRingSlots = slots;
+        t.ceTargetRingRows = rows;
+    }
+
+    /**
+     * Поставить H2D целей и CE в стрим. {@code gradGpu.clear()} не нужен: ядро пишет каждый элемент ∂logits.
+     * Сумма loss обнуляется только при {@code resetWindow} (первый microbatch окна).
+     */
+    static void enqueueDeviceCeWindow(
+            LLMTrainer t, Tensor logits, Tensor target, boolean resetWindow, int ringSlot) {
+        t.model.releaseSampledTrainLossBinding();
+        int[] logitShape = logits.getShape();
+        int batch = logitShape[0];
+        int seqLen = logitShape[1];
+        int vocabSize = logitShape[2];
+        int nrows = batch * seqLen;
+        long need = (long) nrows * (long) vocabSize;
+        GpuFloatBuffer existingGrad = t.model.deviceLogitsGradBuffer();
+        if (existingGrad != null && !existingGrad.isClosed() && existingGrad.numFloats() < need
+                && TensorOpsGPU.isGpuAvailable()) {
+            TensorOpsGPU.synchronizeStream();
+        }
+        GpuFloatBuffer logitsGpu = t.model.deviceLogitsBuffer();
+        GpuFloatBuffer gradGpu = t.model.ensureDeviceLogitsGradBuffer(nrows * vocabSize);
+        if (t.ceTargetsDevice == null || t.ceTargetsCapRows < nrows) {
+            if (t.ceTargetsDevice != null && TensorOpsGPU.isGpuAvailable()) {
+                TensorOpsGPU.synchronizeStream();
+            }
+            if (t.ceTargetsDevice != null) {
+                t.ceTargetsDevice.close();
+            }
+            t.ceTargetsDevice = GpuIntBuffer.allocate(nrows);
+            t.ceTargetsCapRows = nrows;
+        }
+        int slots = Math.max(1, t.config.accumulationSteps);
+        ensureCeTargetRing(t, slots, Math.max(nrows, 1));
+        if (ringSlot < 0 || ringSlot >= t.ceTargetRingSlots) {
+            throw new IllegalStateException(
+                    "CE ring slot " + ringSlot + " outside 0.." + (t.ceTargetRingSlots - 1));
+        }
+        fillCeTargetsHostSanitized(t, target, nrows, vocabSize);
+        IntBuffer view = t.ceTargetHostView[ringSlot];
+        view.clear();
+        view.put(t.ceHostTargetScratch, 0, nrows);
+        t.ceTargetsDevice.copyFromPinnedAsync(t.ceTargetHostPinned[ringSlot], nrows);
+        if (resetWindow) {
+            TensorOpsGPU.ceLossWindowReset();
+        }
+        float gradScaleOverTotal = ceFusedGradScaleOverTotal(t);
+        TensorOpsGPU.crossEntropySoftmaxGradLossGpuDeviceTargetsDeviceAccumulate(
                 logitsGpu,
                 t.ceTargetsDevice,
                 gradGpu,

@@ -552,6 +552,58 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_rmsNormBackwardGPUDe
     launch_rms_norm_bwd(go, x, gamma, eps, gx, gg, outer, lastDim);
 }
 
+JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_rmsNormBackwardResidualGPUDevice(
+    JNIEnv* env, jclass clazz, jlong dGOut, jlong dX, jlong dGamma, jfloat eps, jlong dGX, jlong dGGamma,
+    jlong dResidualAdd, jint outer, jint lastDim) {
+    (void) env;
+    (void) clazz;
+    if (outer <= 0 || lastDim <= 0 || dGOut == 0 || dX == 0 || dGamma == 0 || dGX == 0 || dGGamma == 0
+            || dResidualAdd == 0) {
+        return;
+    }
+    float* go = reinterpret_cast<float*>(static_cast<uintptr_t>(dGOut));
+    float* x = reinterpret_cast<float*>(static_cast<uintptr_t>(dX));
+    float* gamma = reinterpret_cast<float*>(static_cast<uintptr_t>(dGamma));
+    float* gx = reinterpret_cast<float*>(static_cast<uintptr_t>(dGX));
+    float* gg = reinterpret_cast<float*>(static_cast<uintptr_t>(dGGamma));
+    const float* residual = reinterpret_cast<const float*>(static_cast<uintptr_t>(dResidualAdd));
+    launch_rms_norm_bwd(go, x, gamma, eps, gx, gg, outer, lastDim, residual);
+}
+
+JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_swigluActGPUDevice(
+    JNIEnv* env, jclass clazz, jlong dH1, jlong dGate, jlong dHAct, jint n) {
+    (void) env;
+    (void) clazz;
+    if (n <= 0 || dH1 == 0 || dGate == 0 || dHAct == 0) {
+        return;
+    }
+    const float* h1 = reinterpret_cast<const float*>(static_cast<uintptr_t>(dH1));
+    const float* gate = reinterpret_cast<const float*>(static_cast<uintptr_t>(dGate));
+    float* hAct = reinterpret_cast<float*>(static_cast<uintptr_t>(dHAct));
+    int threads = jgpt_cuda_get_optimal_block_size();
+    int blocks = (n + threads - 1) / threads;
+    swiglu_act_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(h1, gate, hAct, n);
+    JGPT_KERNEL_LAUNCH_CHECK();
+}
+
+JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_swigluBackwardGPUDevice(
+    JNIEnv* env, jclass clazz, jlong dHact, jlong dH1In, jlong dGateIn, jlong dDH1, jlong dDGate, jint n) {
+    (void) env;
+    (void) clazz;
+    if (n <= 0 || dHact == 0 || dH1In == 0 || dGateIn == 0 || dDH1 == 0 || dDGate == 0) {
+        return;
+    }
+    const float* dHactP = reinterpret_cast<const float*>(static_cast<uintptr_t>(dHact));
+    const float* h1 = reinterpret_cast<const float*>(static_cast<uintptr_t>(dH1In));
+    const float* gate = reinterpret_cast<const float*>(static_cast<uintptr_t>(dGateIn));
+    float* dH1 = reinterpret_cast<float*>(static_cast<uintptr_t>(dDH1));
+    float* dGate = reinterpret_cast<float*>(static_cast<uintptr_t>(dDGate));
+    int threads = jgpt_cuda_get_optimal_block_size();
+    int blocks = (n + threads - 1) / threads;
+    swiglu_bwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(dHactP, h1, gate, dH1, dGate, n);
+    JGPT_KERNEL_LAUNCH_CHECK();
+}
+
 JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_multiplyBackwardGPU(
     JNIEnv* env, jclass clazz, jfloatArray h_gOut, jfloatArray h_a, jfloatArray h_b, jfloatArray h_gA,
     jfloatArray h_gB, jint n) {

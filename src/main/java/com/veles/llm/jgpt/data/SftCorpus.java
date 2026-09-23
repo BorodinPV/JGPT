@@ -57,10 +57,17 @@ public final class SftCorpus {
         int parsed = 0;
         int skipped = 0;
         int withLoss = 0;
+        int splitDialogs = 0;
+        int badRole = 0;
+        int badSystem = 0;
+        int maxTokens = loader.getMaxSeqLen() + 1;
         for (Path p : jsonlFiles) {
-            EncodeFileResult file = encodeFile(tokenizer, p);
+            EncodeFileResult file = encodeFile(tokenizer, p, maxTokens);
             parsed += file.ok;
             skipped += file.skipped;
+            splitDialogs += file.splitDialogs;
+            badRole += file.badRole;
+            badSystem += file.badSystem;
             List<SftExampleEncoder.Encoded> encoded = encodedOf(file.labeled);
             file.labeled.clear();
             List<SftWindowPacker.Window> windows =
@@ -71,10 +78,13 @@ public final class SftCorpus {
             log.info("[SFT]   {} → {} диалогов, {} окон", p.getFileName(), file.ok, fileWindows);
         }
         log.info(
-                "[SFT] диалогов={} окон={} (с лоссом), пропущено строк/окон={}",
+                "[SFT] диалогов={} окон={} (с лоссом), пропущено строк/окон={} разрезано={} role={} system={}",
                 parsed,
                 withLoss,
-                skipped);
+                skipped,
+                splitDialogs,
+                badRole,
+                badSystem);
         return withLoss;
     }
 
@@ -96,10 +106,17 @@ public final class SftCorpus {
         List<LabeledExample> all = new ArrayList<>();
         int parsed = 0;
         int skipped = 0;
+        int splitDialogs = 0;
+        int badRole = 0;
+        int badSystem = 0;
+        int maxTokens = train.getMaxSeqLen() + 1;
         for (Path p : jsonlFiles) {
-            EncodeFileResult file = encodeFile(tokenizer, p);
+            EncodeFileResult file = encodeFile(tokenizer, p, maxTokens);
             parsed += file.ok;
             skipped += file.skipped;
+            splitDialogs += file.splitDialogs;
+            badRole += file.badRole;
+            badSystem += file.badSystem;
             all.addAll(file.labeled);
             log.info("[SFT]   {} → {} диалогов", p.getFileName(), file.ok);
         }
@@ -123,19 +140,22 @@ public final class SftCorpus {
                     bs);
             int withLoss = addWindows(train, trainWindows) + addWindows(train, valWindows);
             log.info(
-                    "[SFT] split=dialog (по уникальному user) seed={} диалогов={} unique={} train_окон={} val_окон=0 (отключён) skipped={}",
+                    "[SFT] split=dialog (по уникальному user) seed={} диалогов={} unique={} train_окон={} val_окон=0 (отключён) skipped={} разрезано={} role={} system={}",
                     seed,
                     parsed,
                     unique,
                     withLoss,
-                    skipped);
+                    skipped,
+                    splitDialogs,
+                    badRole,
+                    badSystem);
             return withLoss;
         }
         int trainWindowsN = addWindows(train, trainWindows);
         int valWindowsN = addWindows(eval, valWindows);
         skipped += (trainWindows.size() - trainWindowsN) + (valWindows.size() - valWindowsN);
         log.info(
-                "[SFT] split=dialog (по уникальному user) fraction={} seed={} диалогов={} unique={}/val_unique={} train_окон={} val_окон={} skipped={}",
+                "[SFT] split=dialog (по уникальному user) fraction={} seed={} диалогов={} unique={}/val_unique={} train_окон={} val_окон={} skipped={} разрезано={} role={} system={}",
                 String.format(java.util.Locale.ROOT, "%.4f", valFrac),
                 seed,
                 parsed,
@@ -143,7 +163,10 @@ public final class SftCorpus {
                 uniqueVal,
                 trainWindowsN,
                 valWindowsN,
-                skipped);
+                skipped,
+                splitDialogs,
+                badRole,
+                badSystem);
         return trainWindowsN;
     }
 
@@ -274,24 +297,42 @@ public final class SftCorpus {
         return out;
     }
 
-    private static EncodeFileResult encodeFile(BPETokenizer tokenizer, Path p) throws IOException {
+    private static EncodeFileResult encodeFile(BPETokenizer tokenizer, Path p, int maxTokens) throws IOException {
         EncodeFileResult r = new EncodeFileResult();
         try (BufferedReader br = Files.newBufferedReader(p, StandardCharsets.UTF_8)) {
             String line;
             while ((line = br.readLine()) != null) {
-                List<SftTurn> turns;
+                SftJsonlParser.Line parsed;
                 try {
-                    turns = SftJsonlParser.parseLine(line);
+                    parsed = SftJsonlParser.parse(line);
                 } catch (RuntimeException e) {
                     r.skipped++;
                     continue;
                 }
-                SftExampleEncoder.Encoded ex = SftExampleEncoder.encode(tokenizer, turns);
-                if (ex == null) {
+                if (parsed.skip == SftJsonlParser.Line.Skip.UNKNOWN_ROLE) {
+                    r.badRole++;
                     r.skipped++;
                     continue;
                 }
-                r.labeled.add(new LabeledExample(firstUserKey(turns), ex));
+                if (parsed.skip == SftJsonlParser.Line.Skip.SYSTEM_NOT_PREFIX) {
+                    r.badSystem++;
+                    r.skipped++;
+                    continue;
+                }
+                List<SftTurn> turns = parsed.turns;
+                List<SftExampleEncoder.Encoded> parts =
+                        SftExampleEncoder.encodeFitting(tokenizer, turns, maxTokens);
+                if (parts.isEmpty()) {
+                    r.skipped++;
+                    continue;
+                }
+                if (parts.size() > 1) {
+                    r.splitDialogs++;
+                }
+                String key = firstUserKey(turns);
+                for (SftExampleEncoder.Encoded ex : parts) {
+                    r.labeled.add(new LabeledExample(key, ex));
+                }
                 r.ok++;
             }
         }
@@ -343,5 +384,8 @@ public final class SftCorpus {
         final List<LabeledExample> labeled = new ArrayList<>();
         int ok;
         int skipped;
+        int splitDialogs;
+        int badRole;
+        int badSystem;
     }
 }

@@ -86,9 +86,6 @@ public final class GPTModel {
 
     boolean decoderLayerGraphRuntimeDisabled;
 
-    /** Однократное сообщение «graph в training не используется из-за dropout». */
-    boolean decoderLayerGraphDropoutWarned;
-
     /**
      * Env {@code JGPT_DECODER_LAYER_CUDA_GRAPH_LOG=1}: логи указателей и сравнение снимка с момента capture (см.
      * {@link LLMConfig#decoderLayerCudaGraphDebugLogFromEnvOrProp()}).
@@ -126,6 +123,17 @@ public final class GPTModel {
 
     /** Device-копии активаций по слоям для полного decoder backward без host round-trip. */
     volatile BlockActivationCacheDevice[] blockCachesDevice;
+
+    /**
+     * Один полный кэш на пересчёт слоя в backward ({@code JGPT_ACTIVATION_CHECKPOINT}). Пока не {@code null},
+     * {@link #blockCachesDevice} хранит только вход слоя.
+     */
+    BlockActivationCacheDevice activationCheckpointScratch;
+
+    /** Вход слоя для пересчёта (копия сохранённого X_IN). */
+    GpuFloatBuffer recomputeHidden;
+
+    private boolean activationCheckpointLogged;
 
     /**
      * Сохранять активации блока в FP16 в {@link BlockActivationCache} (env {@code
@@ -596,6 +604,12 @@ public final class GPTModel {
     }
 
     private void closeBlockCachesDevice() {
+        if (activationCheckpointScratch != null) {
+            activationCheckpointScratch.close();
+            activationCheckpointScratch = null;
+        }
+        recomputeHidden = closeGpuBuffer(recomputeHidden);
+        activationCheckpointLogged = false;
         if (blockCachesDevice == null) {
             return;
         }
@@ -612,6 +626,42 @@ public final class GPTModel {
          */
         destroyDecoderLayerCudaGraphs();
         decoderLayerGraphCaptureKey = Integer.MIN_VALUE;
+    }
+
+    /**
+     * Кэши слоёв перед training-forward. При {@code JGPT_ACTIVATION_CHECKPOINT=1} на слой остаётся только вход;
+     * полный набор слотов — в {@link #activationCheckpointScratch}, его заполняет пересчёт в backward.
+     */
+    private void prepareDeviceActivationCaches(int batch, int seqLen) {
+        boolean ckpt = LLMConfig.activationCheckpointFromEnvOrProp();
+        if (blockCachesDevice == null || blockCachesDevice.length != numLayers) {
+            closeBlockCachesDevice();
+            blockCachesDevice = new BlockActivationCacheDevice[numLayers];
+        }
+        for (int i = 0; i < numLayers; i++) {
+            if (blockCachesDevice[i] == null) {
+                blockCachesDevice[i] = new BlockActivationCacheDevice();
+            }
+            blockCachesDevice[i].setInputsOnly(ckpt);
+            blockCachesDevice[i].ensure(batch, seqLen, dModel, numHeads, dIntermediate);
+        }
+        if (ckpt) {
+            if (activationCheckpointScratch == null) {
+                activationCheckpointScratch = new BlockActivationCacheDevice();
+            }
+            activationCheckpointScratch.setInputsOnly(false);
+            activationCheckpointScratch.ensure(batch, seqLen, dModel, numHeads, dIntermediate);
+            if (!activationCheckpointLogged) {
+                activationCheckpointLogged = true;
+                log.info(
+                        "[CKPT] пересчёт активаций: на слой хранится только вход, полный кэш один. "
+                                + "Backward повторяет forward слоя тем же dropout-seed. Батч не менялся.");
+            }
+        } else if (activationCheckpointScratch != null) {
+            activationCheckpointScratch.close();
+            activationCheckpointScratch = null;
+            recomputeHidden = closeGpuBuffer(recomputeHidden);
+        }
     }
 
     /**
@@ -1216,16 +1266,7 @@ public final class GPTModel {
                             && TensorOpsGPU.isGpuAvailable();
             if (deviceOnlyActivations) {
                 blockCaches = null;
-                if (blockCachesDevice == null || blockCachesDevice.length != numLayers) {
-                    closeBlockCachesDevice();
-                    blockCachesDevice = new BlockActivationCacheDevice[numLayers];
-                }
-                for (int i = 0; i < numLayers; i++) {
-                    if (blockCachesDevice[i] == null) {
-                        blockCachesDevice[i] = new BlockActivationCacheDevice();
-                    }
-                    blockCachesDevice[i].ensure(batch, seqLen, dModel, numHeads, dIntermediate);
-                }
+                prepareDeviceActivationCaches(batch, seqLen);
             } else {
                 if (blockCaches == null || blockCaches.length != numLayers) {
                     blockCaches = new BlockActivationCache[numLayers];
@@ -1388,16 +1429,7 @@ public final class GPTModel {
             lastMask = mask;
 
             blockCaches = null;
-            if (blockCachesDevice == null || blockCachesDevice.length != numLayers) {
-                closeBlockCachesDevice();
-                blockCachesDevice = new BlockActivationCacheDevice[numLayers];
-            }
-            for (int i = 0; i < numLayers; i++) {
-                if (blockCachesDevice[i] == null) {
-                    blockCachesDevice[i] = new BlockActivationCacheDevice();
-                }
-                blockCachesDevice[i].ensure(batch, seqLen, dModel, numHeads, dIntermediate);
-            }
+            prepareDeviceActivationCaches(batch, seqLen);
 
             GpuFloatBuffer emb = forwardGpuEmbeddings(inputTokens);
             GpuFloatBuffer decOut = forwardGpuDecoder(emb, mask, true, batch, seqLen);
@@ -1535,6 +1567,16 @@ public final class GPTModel {
         lastSampledCandidateGradGpu = null;
         lastSampledCandidateCount = 0;
         lastLogitsGradGpu = closeGpuBuffer(lastLogitsGradGpu);
+    }
+
+    /**
+     * Снимает привязку sampled-CE, не освобождая буфер ∂logits.
+     * Оконный full-vocab CE переиспользует тот же буфер между microbatch без sync.
+     */
+    public void releaseSampledTrainLossBinding() {
+        lastSampledCandidateIdsGpu = null;
+        lastSampledCandidateGradGpu = null;
+        lastSampledCandidateCount = 0;
     }
 
     /**

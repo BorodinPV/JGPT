@@ -88,8 +88,8 @@ JGPT_FA_TILE_SIZE=128 cmake ..
 - Increase `JGPT_FP16_DYNAMIC_GROWTH_INTERVAL` / Увеличить `JGPT_FP16_DYNAMIC_GROWTH_INTERVAL`
 
 ### Q: The log shows `[FP16] scale … ÷64 после генерации` and the scale drops to 1 / Scale падает до 1 после генерации
-**A:** `JGPT_INTERACTIVE_EVERY>0` generates a sample every N steps, and each sample divides the loss scale by 64 while growth is only ×2 per 50 steps. Set `JGPT_INTERACTIVE_EVERY=0` (the wide presets do) and check quality with `jgpt-chat-*.cmd` or the GUI chat instead. A healthy run oscillates between 32768 and 65536 with only `÷2 после eval`.  
-**Ответ:** Каждый промежуточный сэмпл делит scale на 64, рост — только ×2 за 50 шагов. Поставьте `JGPT_INTERACTIVE_EVERY=0` (в wide-пресетах уже так) и смотрите качество через чат. Здоровый прогон — scale 32768↔65536 и только `÷2 после eval`.
+**A:** `JGPT_INTERACTIVE_EVERY>0` generates a sample every N steps, and each sample divides the loss scale by 64 while growth is only ×2 per 50 steps. Set `JGPT_INTERACTIVE_EVERY=0` (the wide presets do) and check quality with `jgpt-chat-*.cmd` or the GUI chat instead. A healthy run oscillates between 32768 and 65536 with only `÷2 после eval`. If the log then says overflow at the minimum scale `1.000×` for many steps in a row, weights are no longer updating: soft-stop and resume the same launcher with no flags. The code default soften after eval is ÷8 (`JGPT_FP16_AUX_SOFTEN_EVAL`); the 12L SFT envs use ÷2.  
+**Ответ:** Каждый промежуточный сэмпл делит scale на 64, рост — только ×2 за 50 шагов. Поставьте `JGPT_INTERACTIVE_EVERY=0` (в wide-пресетах уже так) и смотрите качество через чат. Здоровый прогон — scale 32768↔65536 и только `÷2 после eval`. Если дальше идут сотни пропусков при scale `1.000×`, веса уже не обновляются: мягкий стоп и тот же скрипт без флагов. В коде запас после eval — ÷8; в env 12L SFT стоит ÷2.
 
 ### Q: How to stop training? / Как остановить обучение?
 **A:** Windows: `.\scripts\windows\jgpt-stop-train.cmd` (creates `state\STOP`; the trainer writes `checkpoint_final.bin` and exits) or the "Стоп" button in the GUI. Do **not** press Ctrl+C in PowerShell — it kills java without a checkpoint. Linux: Ctrl+C / SIGTERM go through the shutdown hook.  
@@ -100,8 +100,8 @@ JGPT_FA_TILE_SIZE=128 cmake ..
 **Ответ:** Тот же скрипт без флагов — подхватит самый свежий чекпоинт из `final / step_N / epoch_N / best`; после жёсткого обрыва теряется не больше `JGPT_SAVE_EVERY_STEPS` шагов. `--restart-plan` — веса и Adam остаются, шаг/LR/эпоха/best с нуля. `--fresh` — архив и с нуля.
 
 ### Q: The pretrain model writes wiki-style nonsense in chat / Претрейн в чате пишет вики-бред
-**A:** Expected. The pretrain corpus is ruwiki + a few classics; the model learned to continue text, not to answer. Test it with `--raw --temperature 0 --top-k 1` to see coherent completions, then run SFT (`jgpt-train-28L-wide-sft.cmd`) — that is what teaches the `<user>`/`<assistant>` format and short answers.  
-**Ответ:** Ожидаемо: корпус — вики, модель продолжает текст, а не отвечает. Проверяйте `--raw --temperature 0 --top-k 1`, а формат ответов даёт SFT.
+**A:** Expected. The pretrain corpus is ruwiki + a few classics; the model learned to continue text, not to answer. Test it with the chat template off. Format comes from SFT. For 12L-768 load `checkpoints/wide_12L_768_sft_wide/model_best.bin` with the user/assistant template on. A 139M model still answers off-topic; that is the size, not a broken checkpoint.  
+**Ответ:** Ожидаемо: корпус — вики, модель продолжает текст, а не отвечает. Шаблон чата для претрейна выключен. Формат даёт SFT. Для 12L грузите `checkpoints/wide_12L_768_sft_wide/model_best.bin` с шаблоном user/assistant. Ответ мимо вопроса на 139M — предел размера.
 
 ---
 
@@ -146,7 +146,7 @@ Typical ratio / Типичное соотношение: backward = 1.0-1.2x for
 - Warp-level reduction for embeddings / Редукция уровня warp для embeddings
 - FP16 Tensor Cores for GEMM / FP16 Tensor Cores для GEMM
 - GPU dropout with seed-derived masks (no mask storage) / GPU dropout без хранения масок
-- CUDA Graph for decoder layers (off while dropout is active) / CUDA Graph для слоёв декодера (выкл. при dropout)
+- CUDA Graph for decoder layers (dropout seed in a device buffer so the mask is not baked in) / CUDA Graph слоёв: seed dropout в device-буфере
 - Atomic checkpoint writes, v5 format with loss-scaler state / Атомарные чекпоинты v5
 
 ### Q: How do I run the GUI? / Как запустить GUI?

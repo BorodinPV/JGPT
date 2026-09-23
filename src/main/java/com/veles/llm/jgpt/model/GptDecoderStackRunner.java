@@ -358,6 +358,33 @@ final class GptDecoderStackRunner {
     }
 
     /**
+     * Повтор forward одного слоя в {@link GPTModel#activationCheckpointScratch} из сохранённого входа.
+     * {@link GpuDropout#beginTrainingForward()} не вызывается: seed микробатча уже на device, маска совпадает.
+     * Eager, не CUDA graph: граф прямого прохода не пишет Q/K/V/FFN в кэш слоя.
+     */
+    static void recomputeDecoderLayerFromSavedInput(
+            GPTModel m, int layer, int batch, int seqLen, Tensor mask) {
+        BlockActivationCacheDevice saved = m.blockCachesDevice[layer];
+        BlockActivationCacheDevice scratch = m.activationCheckpointScratch;
+        if (saved == null || scratch == null) {
+            throw new IllegalStateException("activation checkpoint: нет сохранённого входа или scratch-кэша");
+        }
+        int plane = Math.multiplyExact(Math.multiplyExact(batch, seqLen), m.dModel);
+        m.recomputeHidden = GPTModel.ensureGpuBuffer(m.recomputeHidden, plane);
+        saved.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.X_IN, m.recomputeHidden, plane);
+        m.decoderChainPing = GPTModel.ensureGpuBuffer(m.decoderChainPing, plane);
+        m.decoderChainPong = GPTModel.ensureGpuBuffer(m.decoderChainPong, plane);
+        GpuFloatBuffer attnOut =
+                GPTModel.decoderScratchOther(m.recomputeHidden, m.decoderChainPing, m.decoderChainPong);
+        GpuFloatBuffer blockOut = GPTModel.decoderScratchOther(attnOut, m.decoderChainPing, m.decoderChainPong);
+        if (!runDecoderLayerResidentEager(
+                m, layer, m.recomputeHidden, attnOut, blockOut, mask, batch, seqLen, scratch)) {
+            throw new IllegalStateException(
+                    "activation checkpoint: слой " + layer + " не пересчитался на device-пути");
+        }
+    }
+
+    /**
      * @return активации после последнего блока (planar на GPU)
      */
     static GpuFloatBuffer runDecoderStackLayers(
@@ -374,18 +401,13 @@ final class GptDecoderStackRunner {
         m.decoderChainPong = GPTModel.ensureGpuBuffer(m.decoderChainPong, plane);
 
         /*
-         * Dropout-seed передаётся аргументом ядра и при capture «запёкся» бы в графе (одна и та же маска на все
-         * шаги) → в training при активном dropout слои идут eager; инференс (trainingStep=false) графом пользуется.
+         * stepSeed лежит в стабильном device-буфере (GpuDropout.beginTrainingForward → upload). Кернел dropout
+         * читает pointer; layer/site — аргументы узла графа (граф на слой свой). Раньше seed был launch-arg и
+         * запекался → training с dropout шёл только eager.
          */
-        boolean dropoutBlocksGraph = trainingStep && GpuDropout.isActive();
-        if (dropoutBlocksGraph && m.decoderLayerCudaGraphWanted && !m.decoderLayerGraphDropoutWarned) {
-            m.decoderLayerGraphDropoutWarned = true;
-            log.info("JGPT_DECODER_LAYER_CUDA_GRAPH: в training не используется, пока JGPT_DROPOUT > 0 (seed маски в графе).");
-        }
         boolean wantGraph =
                 m.decoderLayerCudaGraphWanted
                         && !m.decoderLayerGraphRuntimeDisabled
-                        && !dropoutBlocksGraph
                         && m.decoderLayerGraphExec != null
                         && TensorOpsGPU.isGpuAvailable();
         if (wantGraph) {

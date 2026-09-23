@@ -564,23 +564,23 @@ public final class TransformerBackward {
             TensorOpsGPU.matmulGpuDeviceEx(
                     ws.getDK(),
                     useResidentW ? attnResident.wk() : ws.getWk(),
-                    ws.getGradTmp(),
+                    ws.getGradX(),
                     rows,
                     dModel,
                     dModel,
                     false,
-                    true);
-            TensorOpsGPU.accumulateAddGpuDevice(ws.getGradX(), ws.getGradTmp(), rows * dModel);
+                    true,
+                    1f);
             TensorOpsGPU.matmulGpuDeviceEx(
                     ws.getDV(),
                     useResidentW ? attnResident.wv() : ws.getWv(),
-                    ws.getGradTmp(),
+                    ws.getGradX(),
                     rows,
                     dModel,
                     dModel,
                     false,
-                    true);
-            TensorOpsGPU.accumulateAddGpuDevice(ws.getGradX(), ws.getGradTmp(), rows * dModel);
+                    true,
+                    1f);
 
             TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDQ(), ws.getGradWq(), dModel, rows, dModel, true, false);
             TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDK(), ws.getGradWk(), dModel, rows, dModel, true, false);
@@ -870,11 +870,8 @@ public final class TransformerBackward {
                     true);
             TensorOpsGPU.matmulGpuDeviceEx(
                     ws.getHAct(), ws.getGradOut(), ws.getDW2(), dInt, rows, dModel, true, false);
-            TensorOpsGPU.multiplyBackwardGpuDevice(
-                    ws.getDHact(), ws.getH1(), ws.getGateSwish(), ws.getDH1(), ws.getDGateSwish(), rows * dInt);
-            TensorOpsGPU.multiplyBackwardGpuDevice(
-                    ws.getDGateSwish(), ws.getGate(), ws.getSig(), ws.getDGate(), ws.getDSig(), rows * dInt);
-            TensorOpsGPU.sigmoidBackwardGpuDevice(ws.getDSig(), ws.getGate(), ws.getDGate(), rows * dInt);
+            TensorOpsGPU.swigluBackwardGpuDevice(
+                    ws.getDHact(), ws.getH1(), ws.getGate(), ws.getDH1(), ws.getDGate(), rows * dInt);
 
             TensorOpsGPU.matmulGpuDeviceEx(
                     ws.getDH1(),
@@ -888,27 +885,27 @@ public final class TransformerBackward {
             TensorOpsGPU.matmulGpuDeviceEx(
                     ws.getDGate(),
                     useResidentW ? ffnResident.w3() : ws.getW3(),
-                    ws.getDXTmp(),
+                    ws.getDXNorm2(),
                     rows,
                     dInt,
                     dModel,
                     false,
-                    true);
-            TensorOpsGPU.accumulateAddGpuDevice(ws.getDXNorm2(), ws.getDXTmp(), rows * dModel);
+                    true,
+                    1f);
 
             TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDH1(), ws.getDW1(), dModel, rows, dInt, true, false);
             TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDGate(), ws.getDW3(), dModel, rows, dInt, true, false);
 
-            TensorOpsGPU.rmsNormBackwardGpuDevice(
+            TensorOpsGPU.rmsNormBackwardResidualGpuDevice(
                     ws.getDXNorm2(),
                     ws.getXRes1(),
                     useResidentW ? ffnResident.normGamma() : ws.getNormGamma(),
                     TensorOpsGPU.rmsNormEps(),
                     ws.getDXRes1(),
                     ws.getDNorm2(),
+                    ws.getGradOut(),
                     rows,
                     dModel);
-            TensorOpsGPU.accumulateAddGpuDevice(ws.getDXRes1(), ws.getGradOut(), rows * dModel);
 
             ws.getDXRes1().copyTo(gradXRes1.gradBuffer(), 0, rows * dModel);
             GpuPendingGradients.accumulate(gradNorm2, ws.getDNorm2(), dModel);
@@ -955,9 +952,7 @@ public final class TransformerBackward {
             }
             cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.FFN_H1, ws.getH1(), rows * dInt);
             cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.FFN_GATE, ws.getGate(), rows * dInt);
-            TensorOpsGPU.sigmoidGpuDevice(ws.getGate(), ws.getSig(), rows * dInt);
-            TensorOpsGPU.multiplyGpuDevice(ws.getGate(), ws.getSig(), ws.getGateSwish(), rows * dInt);
-            TensorOpsGPU.multiplyGpuDevice(ws.getH1(), ws.getGateSwish(), ws.getHAct(), rows * dInt);
+            TensorOpsGPU.swigluActGpuDevice(ws.getH1(), ws.getGate(), ws.getHAct(), rows * dInt);
 
             ws.getDHact().clear();
             ws.getDH1().clear();
@@ -993,11 +988,8 @@ public final class TransformerBackward {
                     true);
             TensorOpsGPU.matmulGpuDeviceEx(
                     ws.getHAct(), gradFfnBranch, ws.getDW2(), dInt, rows, dModel, true, false);
-            TensorOpsGPU.multiplyBackwardGpuDevice(
-                    ws.getDHact(), ws.getH1(), ws.getGateSwish(), ws.getDH1(), ws.getDGateSwish(), rows * dInt);
-            TensorOpsGPU.multiplyBackwardGpuDevice(
-                    ws.getDGateSwish(), ws.getGate(), ws.getSig(), ws.getDGate(), ws.getDSig(), rows * dInt);
-            TensorOpsGPU.sigmoidBackwardGpuDevice(ws.getDSig(), ws.getGate(), ws.getDGate(), rows * dInt);
+            TensorOpsGPU.swigluBackwardGpuDevice(
+                    ws.getDHact(), ws.getH1(), ws.getGate(), ws.getDH1(), ws.getDGate(), rows * dInt);
 
             TensorOpsGPU.matmulGpuDeviceEx(
                     ws.getDH1(),
@@ -1011,27 +1003,27 @@ public final class TransformerBackward {
             TensorOpsGPU.matmulGpuDeviceEx(
                     ws.getDGate(),
                     useResidentW ? ffnResident.w3() : ws.getW3(),
-                    ws.getDXTmp(),
+                    ws.getDXNorm2(),
                     rows,
                     dInt,
                     dModel,
                     false,
-                    true);
-            TensorOpsGPU.accumulateAddGpuDevice(ws.getDXNorm2(), ws.getDXTmp(), rows * dModel);
+                    true,
+                    1f);
 
             TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDH1(), ws.getDW1(), dModel, rows, dInt, true, false);
             TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDGate(), ws.getDW3(), dModel, rows, dInt, true, false);
 
-            TensorOpsGPU.rmsNormBackwardGpuDevice(
+            TensorOpsGPU.rmsNormBackwardResidualGpuDevice(
                     ws.getDXNorm2(),
                     ws.getXRes1(),
                     useResidentW ? ffnResident.normGamma() : ws.getNormGamma(),
                     TensorOpsGPU.rmsNormEps(),
                     ws.getDXRes1(),
                     ws.getDNorm2(),
+                    ws.getGradOut(),
                     rows,
                     dModel);
-            TensorOpsGPU.accumulateAddGpuDevice(ws.getDXRes1(), ws.getGradOut(), rows * dModel);
 
             dGradXRes1.copyFromDevice(ws.getDXRes1(), rows * dModel);
             GpuPendingGradients.accumulate(gradNorm2, ws.getDNorm2(), dModel);
@@ -1208,23 +1200,23 @@ public final class TransformerBackward {
             TensorOpsGPU.matmulGpuDeviceEx(
                     ws.getDK(),
                     useResidentW ? attnResident.wk() : ws.getWk(),
-                    ws.getGradTmp(),
+                    ws.getGradX(),
                     rows,
                     dModel,
                     dModel,
                     false,
-                    true);
-            TensorOpsGPU.accumulateAddGpuDevice(ws.getGradX(), ws.getGradTmp(), rows * dModel);
+                    true,
+                    1f);
             TensorOpsGPU.matmulGpuDeviceEx(
                     ws.getDV(),
                     useResidentW ? attnResident.wv() : ws.getWv(),
-                    ws.getGradTmp(),
+                    ws.getGradX(),
                     rows,
                     dModel,
                     dModel,
                     false,
-                    true);
-            TensorOpsGPU.accumulateAddGpuDevice(ws.getGradX(), ws.getGradTmp(), rows * dModel);
+                    true,
+                    1f);
 
             TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDQ(), ws.getGradWq(), dModel, rows, dModel, true, false);
             TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDK(), ws.getGradWk(), dModel, rows, dModel, true, false);

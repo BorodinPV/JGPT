@@ -16,8 +16,10 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -227,26 +229,37 @@ public final class AllBooksTrain {
             }
         } else {
             int threads = Math.max(1, Runtime.getRuntime().availableProcessors() - 1);
-            log.info("[DATA] кодирование: {} потоков (последовательно для экономии памяти)", threads);
+            log.info("[DATA] кодирование: {} потоков", threads);
 
             long totalChars = 0;
             int skipped = 0;
-            List<int[]> docs = new ArrayList<>(books.size());
+            int nBooks = books.size();
+            List<int[]> docs = new ArrayList<>(nBooks);
+            // Окно из `threads` задач: раньше submit сразу ждал future.get(), и пул работал в один поток.
+            Deque<Future<int[]>> pending = new ArrayDeque<>(threads);
+            Deque<Path> pendingPaths = new ArrayDeque<>(threads);
 
             try (ExecutorService pool = Executors.newFixedThreadPool(threads)) {
-                for (Path p : books) {
+                int submitted = 0;
+                while (submitted < nBooks || !pending.isEmpty()) {
+                    while (submitted < nBooks && pending.size() < threads) {
+                        Path path = books.get(submitted++);
+                        pendingPaths.addLast(path);
+                        pending.addLast(pool.submit((Callable<int[]>) () -> {
+                            String text = readUtf8(path);
+                            return tokenizer.encode(text, true);
+                        }));
+                    }
+                    Future<int[]> future = pending.removeFirst();
+                    Path path = pendingPaths.removeFirst();
                     int[] tokens;
                     try {
-                        Future<int[]> future = pool.submit((Callable<int[]>) () -> {
-                            String text = readUtf8(p);
-                            return tokenizer.encode(text, true);
-                        });
                         tokens = future.get();
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                         throw e;
                     } catch (Exception e) {
-                        log.warn("[DATA] ошибка кодирования {}: {}", p.getFileName(), e.getMessage());
+                        log.warn("[DATA] ошибка кодирования {}: {}", path.getFileName(), e.getMessage());
                         skipped++;
                         continue;
                     }
@@ -255,9 +268,13 @@ public final class AllBooksTrain {
                         skipped++;
                         continue;
                     }
-                    totalChars += p.toFile().length();
-                    log.debug("[DATA]   {} → {} токенов", p.getFileName(), tokens.length);
+                    totalChars += path.toFile().length();
+                    log.debug("[DATA]   {} → {} токенов", path.getFileName(), tokens.length);
                     docs.add(tokens);
+                    int done = docs.size() + skipped;
+                    if (done % 100_000 == 0 || done == nBooks) {
+                        log.info("[DATA] закодировано {} / {}", String.format("%,d", done), String.format("%,d", nBooks));
+                    }
                 }
             }
             log.info("[DATA] итого: {} символов, {} документов закодировано, {} пропущено (пустые/ошибка)",

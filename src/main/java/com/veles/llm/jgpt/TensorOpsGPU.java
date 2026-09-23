@@ -407,6 +407,25 @@ public final class TensorOpsGPU {
 
     public static native void dropoutGPUDevice(long dSrc, long dDst, int n, float dropoutProb, long seed);
 
+    /**
+     * Кладёт {@code stepSeed} в стабильный device-буфер (8 байт). Dropout-кернел в CUDA graph читает значение,
+     * а не аргумент launch — маска меняется каждый шаг без recapture.
+     */
+    public static native void uploadDropoutStepSeedGPU(long stepSeed);
+
+    /**
+     * Inverted dropout, seed = mix({@code stepSeed} с device, {@code layer}, {@code site}) как в {@code GpuDropout}.
+     */
+    public static native void dropoutGPUDeviceFromStepSeed(
+            long dSrc, long dDst, int n, float dropoutProb, int layer, int site);
+
+    /**
+     * {@code dst = residual + dropout(branch)} одной маской с {@link #dropoutGPUDeviceFromStepSeed}.
+     * При {@code writeBranch} в {@code branch} остаётся уже дропнутая ветка (её забирает кэш активаций).
+     */
+    public static native void residualDropoutAddFromStepSeedGPUDevice(
+            long dDst, long dResidual, long dBranch, int n, float dropoutProb, int layer, int site, boolean writeBranch);
+
     public static native void multiplyGPU(float[] a, float[] b, float[] c, int n);
 
     public static native void multiplyScalarGPU(float[] a, float[] b, int n, float scalar);
@@ -582,6 +601,31 @@ public final class TensorOpsGPU {
             float gradScale,
             boolean useFp16);
 
+    /**
+     * Обнулить GPU-сумматоры CE окна accumulation ({@code cudaMemsetAsync}, без sync).
+     * Вызывать один раз перед первым microbatch окна.
+     */
+    public static native void ceLossWindowResetGPU();
+
+    /**
+     * CE в сумматоры окна: без memset, без D2H, без sync. Ядро полностью перезаписывает {@code dGrad}.
+     */
+    public static native void crossEntropySoftmaxGradLossGPUDeviceTargetsDeviceAccumulate(
+            long dLogits,
+            long dTargetsInt,
+            long dGrad,
+            int batch,
+            int seqLen,
+            int vocab,
+            float gradScale,
+            boolean useFp16);
+
+    /**
+     * Один барьер на окно: дождаться стрима и прочитать {@code [lossSum, validCount]}.
+     * {@code lossSum} — сумма {@code -log p} по валидным токенам, не среднее.
+     */
+    public static native void ceLossWindowReadGPU(float[] sumAndValid);
+
     /** Чтение среднего CE после {@link #synchronizeStream()} (async-путь). Без sync — гонка. */
     public static native float crossEntropySoftmaxGradLossGPUDeviceReadPendingFromHost();
 
@@ -669,6 +713,25 @@ public final class TensorOpsGPU {
 
     public static native void rmsNormBackwardGPUDevice(
             long dGOut, long dX, long dGamma, float eps, long dGX, long dGGamma, int outer, int lastDim);
+
+    /** Как {@link #rmsNormBackwardGPUDevice}, плюс {@code gX += residualAdd} в том же кернеле. */
+    public static native void rmsNormBackwardResidualGPUDevice(
+            long dGOut,
+            long dX,
+            long dGamma,
+            float eps,
+            long dGX,
+            long dGGamma,
+            long dResidualAdd,
+            int outer,
+            int lastDim);
+
+    /** {@code hAct = h1 * silu(gate)} одним кернелом. */
+    public static native void swigluActGPUDevice(long dH1, long dGate, long dHAct, int n);
+
+    /** SwiGLU backward одним кернелом: пишет {@code dH1 +=}, {@code dGate +=}. */
+    public static native void swigluBackwardGPUDevice(
+            long dHact, long dH1, long dGate, long dDH1, long dDGate, int n);
 
     public static native void geluBackwardGPU(float[] gOut, float[] inp, float[] gIn, int n);
 
@@ -1629,6 +1692,50 @@ public final class TensorOpsGPU {
         TensorOpsGpuDeviceUnary.dropoutGpuDevice(src, dst, n, p, seed);
     }
 
+    /** Копия {@code stepSeed} на device (тот же stream, что dropout/graph). No-op без GPU. */
+    public static void uploadDropoutStepSeed(long stepSeed) {
+        if (!isGpuAvailable()) {
+            return;
+        }
+        uploadDropoutStepSeedGPU(stepSeed);
+    }
+
+    /** См. {@link TensorOpsGpuDeviceUnary#dropoutGpuDeviceFromStepSeed}. */
+    public static void dropoutGpuDeviceFromStepSeed(
+            GpuFloatBuffer src, GpuFloatBuffer dst, int n, float p, int layer, int site) {
+        TensorOpsGpuDeviceUnary.dropoutGpuDeviceFromStepSeed(src, dst, n, p, layer, site);
+    }
+
+    /** См. {@link #residualDropoutAddFromStepSeedGPUDevice}. */
+    public static void residualDropoutAddFromStepSeed(
+            GpuFloatBuffer dst,
+            GpuFloatBuffer residual,
+            GpuFloatBuffer branch,
+            int n,
+            float p,
+            int layer,
+            int site,
+            boolean writeBranch) {
+        if (n <= 0) {
+            throw new IllegalArgumentException("n must be positive");
+        }
+        if (!(p > 0f) || !(p < 1f)) {
+            throw new IllegalArgumentException("dropout p must be in (0,1): " + p);
+        }
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(dst, "dst"), n, "dst");
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(residual, "residual"), n, "residual");
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(branch, "branch"), n, "branch");
+        residualDropoutAddFromStepSeedGPUDevice(
+                dst.devicePointer(),
+                residual.devicePointer(),
+                branch.devicePointer(),
+                n,
+                p,
+                layer,
+                site,
+                writeBranch);
+    }
+
     public static void multiplyBackwardGpuDevice(
             GpuFloatBuffer gOut, GpuFloatBuffer a, GpuFloatBuffer b, GpuFloatBuffer gA, GpuFloatBuffer gB, int n) {
         TensorOpsGpuDeviceUnary.multiplyBackwardGpuDevice(gOut, a, b, gA, gB, n);
@@ -1729,6 +1836,23 @@ public final class TensorOpsGPU {
                 logits, targets, grad, batch, seqLen, vocab, gradScale, fp16);
     }
 
+    /**
+     * CE в сумматоры окна accumulation. Без {@code clear} ∂logits, без D2H и без sync.
+     * Перед первым microbatch окна — {@link #ceLossWindowReset()}, в конце — {@link #ceLossWindowRead()}.
+     */
+    public static void crossEntropySoftmaxGradLossGpuDeviceTargetsDeviceAccumulate(
+            GpuFloatBuffer logits,
+            GpuIntBuffer targets,
+            GpuFloatBuffer grad,
+            int batch,
+            int seqLen,
+            int vocab,
+            float gradScale,
+            boolean fp16) {
+        TensorOpsGpuDeviceCeLm.crossEntropySoftmaxGradLossGpuDeviceTargetsDeviceAccumulate(
+                logits, targets, grad, batch, seqLen, vocab, gradScale, fp16);
+    }
+
     /** Async CE с {@code float[]} targets (device logits); контракт как у {@link #crossEntropySoftmaxGradLossGpuDeviceTargetsDeviceAsync}. */
     public static void crossEntropySoftmaxGradLossGpuDeviceHostFloatTargetsAsync(
             GpuFloatBuffer logits,
@@ -1745,6 +1869,26 @@ public final class TensorOpsGPU {
 
     public static float crossEntropySoftmaxGradLossGpuDeviceReadPendingFromHost() {
         return TensorOpsGpuDeviceCeLm.crossEntropySoftmaxGradLossGpuDeviceReadPendingFromHost();
+    }
+
+    /** Обнулить сумматоры CE окна. Без барьера. */
+    public static void ceLossWindowReset() {
+        if (!isGpuAvailable()) {
+            return;
+        }
+        ceLossWindowResetGPU();
+    }
+
+    /**
+     * Дождаться очереди и вернуть {@code [сумма -log p, число валидных токенов]} за окно accumulation.
+     */
+    public static float[] ceLossWindowRead() {
+        float[] out = new float[2];
+        if (!isGpuAvailable()) {
+            return out;
+        }
+        ceLossWindowReadGPU(out);
+        return out;
     }
 
     public static void gatherLogitsByIdsGpuDevice(
@@ -2014,9 +2158,9 @@ public final class TensorOpsGPU {
      * Запуск захваченного графа на {@code kTensorCudaStream}.
      *
      * <p>Диагностика (натив): при ошибке в stderr — коды {@code cudaGraphLaunch} и {@code cudaGetLastError}, статус
-     * capture потока и снимок SDPA aux. По умолчанию перед запуском выполняется {@code cudaStreamSynchronize} на
-     * основном потоке TensorOps (снижает ложные {@code cudaErrorInvalidValue} от отложенных ошибок). Отключить:
-     * {@code JGPT_DECODER_CUDA_GRAPH_NO_PRELAUNCH_SYNC=1}.
+     * capture потока и снимок SDPA aux. Перед запуском нет {@code cudaStreamSynchronize}.
+     * {@code cudaErrorInvalidValue} — один повтор после sync; три подряд включают барьер до конца процесса.
+     * Вернуть барьер всегда: {@code JGPT_DECODER_CUDA_GRAPH_NO_PRELAUNCH_SYNC=0}.
      *
      * @return {@code false} при ошибке драйвера (в т.ч. illegal memory access) — вызывающий должен отключить graph
      *     и выполнить eager-путь.
@@ -2100,6 +2244,37 @@ public final class TensorOpsGPU {
             int lastDim) {
         TensorOpsGpuDeviceFusedLayout.rmsNormBackwardGpuDevice(
                 gOut, x, gamma, eps, gX, gGamma, outer, lastDim);
+    }
+
+    /** RMSNorm backward и {@code gX += residualAdd} одним кернелом. */
+    public static void rmsNormBackwardResidualGpuDevice(
+            GpuFloatBuffer gOut,
+            GpuFloatBuffer x,
+            GpuFloatBuffer gamma,
+            float eps,
+            GpuFloatBuffer gX,
+            GpuFloatBuffer gGamma,
+            GpuFloatBuffer residualAdd,
+            int outer,
+            int lastDim) {
+        TensorOpsGpuDeviceFusedLayout.rmsNormBackwardResidualGpuDevice(
+                gOut, x, gamma, eps, gX, gGamma, residualAdd, outer, lastDim);
+    }
+
+    /** {@code hAct = h1 * silu(gate)} одним кернелом. */
+    public static void swigluActGpuDevice(GpuFloatBuffer h1, GpuFloatBuffer gate, GpuFloatBuffer hAct, int n) {
+        TensorOpsGpuDeviceFusedLayout.swigluActGpuDevice(h1, gate, hAct, n);
+    }
+
+    /** SwiGLU backward одним кернелом ({@code dH1 +=}, {@code dGate +=}). */
+    public static void swigluBackwardGpuDevice(
+            GpuFloatBuffer dHact,
+            GpuFloatBuffer h1,
+            GpuFloatBuffer gate,
+            GpuFloatBuffer dH1,
+            GpuFloatBuffer dGate,
+            int n) {
+        TensorOpsGpuDeviceFusedLayout.swigluBackwardGpuDevice(dHact, h1, gate, dH1, dGate, n);
     }
 
     /**

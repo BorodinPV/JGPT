@@ -383,6 +383,89 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_crossEntropySoftmaxG
             kTensorCudaStream));
 }
 
+/* Обнулить сумматоры окна accumulation. Без sync: следующий CE на том же стриме увидит нули. */
+JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_ceLossWindowResetGPU(
+    JNIEnv* env, jclass clazz) {
+    (void) env;
+    (void) clazz;
+    jgpt_cuda_ensure_stream();
+    if (jgpt_extra::jgpt_extra_tls().ce.d_loss_sum == nullptr) {
+        CUDA_CHECK_X(cudaMalloc(reinterpret_cast<void**>(&jgpt_extra::jgpt_extra_tls().ce.d_loss_sum), sizeof(float)));
+    }
+    if (jgpt_extra::jgpt_extra_tls().ce.d_valid == nullptr) {
+        CUDA_CHECK_X(cudaMalloc(reinterpret_cast<void**>(&jgpt_extra::jgpt_extra_tls().ce.d_valid), sizeof(unsigned int)));
+    }
+    CUDA_CHECK_X(cudaMemsetAsync(jgpt_extra::jgpt_extra_tls().ce.d_loss_sum, 0, sizeof(float), kTensorCudaStream));
+    CUDA_CHECK_X(cudaMemsetAsync(jgpt_extra::jgpt_extra_tls().ce.d_valid, 0, sizeof(unsigned int), kTensorCudaStream));
+}
+
+/* CE без memset и без D2H: atomicAdd в сумматоры окна. ∂logits перезаписывается целиком. */
+JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_crossEntropySoftmaxGradLossGPUDeviceTargetsDeviceAccumulate(
+    JNIEnv* env, jclass clazz, jlong dLogits, jlong dTargetsInt, jlong dGrad,
+    jint batch, jint seqLen, jint vocab, jfloat gradScale, jboolean useFp16) {
+    (void) env;
+    (void) clazz;
+    if (batch <= 0 || seqLen <= 0 || vocab <= 0 || dTargetsInt == 0) {
+        return;
+    }
+    if (!jgpt_pair_product_fits_int(batch, seqLen)) {
+        fprintf(stderr, "TensorOpsGPU CE window i32 targets: batch*seqLen exceeds INT_MAX\n");
+        return;
+    }
+    const int nrows = static_cast<int>(static_cast<long long>(batch) * static_cast<long long>(seqLen));
+    JGPT_CUDA_GUARD_1D(nrows, sizeof(float), return;);
+    jgpt_cuda_ensure_stream();
+
+    float* logits = reinterpret_cast<float*>(static_cast<uintptr_t>(dLogits));
+    float* grad = reinterpret_cast<float*>(static_cast<uintptr_t>(dGrad));
+    int* targets_i = reinterpret_cast<int*>(static_cast<uintptr_t>(dTargetsInt));
+
+    if (jgpt_extra::jgpt_extra_tls().ce.d_loss_sum == nullptr || jgpt_extra::jgpt_extra_tls().ce.d_valid == nullptr) {
+        fprintf(stderr, "TensorOpsGPU CE window: call ceLossWindowReset before accumulate\n");
+        return;
+    }
+
+    launch_cross_entropy_i32(logits, targets_i, grad, gradScale, jgpt_extra::jgpt_extra_tls().ce.d_loss_sum, jgpt_extra::jgpt_extra_tls().ce.d_valid, nrows, vocab, useFp16 == JNI_TRUE);
+    CUDA_KERNEL_CHECK();
+}
+
+/* Один барьер на окно: D2H суммы -logprob и числа валидных токенов. out[0]=sum, out[1]=valid. */
+JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_ceLossWindowReadGPU(
+    JNIEnv* env, jclass clazz, jfloatArray out) {
+    (void) clazz;
+    if (out == nullptr || env->GetArrayLength(out) < 2) {
+        return;
+    }
+    jgpt_cuda_ensure_stream();
+    float sum = 0.f;
+    unsigned int valid = 0;
+    if (jgpt_extra::jgpt_extra_tls().ce.d_loss_sum != nullptr && jgpt_extra::jgpt_extra_tls().ce.d_valid != nullptr) {
+        ce_async_host_ensure();
+        if (jgpt_extra::jgpt_extra_tls().ce.h_async_loss != nullptr && jgpt_extra::jgpt_extra_tls().ce.h_async_valid != nullptr) {
+            CUDA_CHECK_X(cudaMemcpyAsync(
+                    jgpt_extra::jgpt_extra_tls().ce.h_async_loss,
+                    jgpt_extra::jgpt_extra_tls().ce.d_loss_sum,
+                    sizeof(float),
+                    cudaMemcpyDeviceToHost,
+                    kTensorCudaStream));
+            CUDA_CHECK_X(cudaMemcpyAsync(
+                    jgpt_extra::jgpt_extra_tls().ce.h_async_valid,
+                    jgpt_extra::jgpt_extra_tls().ce.d_valid,
+                    sizeof(unsigned int),
+                    cudaMemcpyDeviceToHost,
+                    kTensorCudaStream));
+        }
+    }
+    CUDA_CHECK_X(cudaStreamSynchronize(kTensorCudaStream));
+    if (jgpt_extra::jgpt_extra_tls().ce.h_async_loss != nullptr && jgpt_extra::jgpt_extra_tls().ce.h_async_valid != nullptr
+            && jgpt_extra::jgpt_extra_tls().ce.d_loss_sum != nullptr) {
+        sum = *jgpt_extra::jgpt_extra_tls().ce.h_async_loss;
+        valid = *jgpt_extra::jgpt_extra_tls().ce.h_async_valid;
+    }
+    jfloat vals[2] = { sum, static_cast<jfloat>(valid) };
+    env->SetFloatArrayRegion(out, 0, 2, vals);
+}
+
 /* Чтение после cudaMemcpyAsync(D2H) для скаляра: нужен предшествующий TensorOpsGPU.synchronizeStream() (до backward,
  * который читает ∂logits с device после того же CE-launch). При ошибке sync в JVM pinned-буферы CE не освобождаются —
  * thread-local, переиспользуются следующим launch (без утечки процесса). */

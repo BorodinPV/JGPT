@@ -17,6 +17,8 @@ import javafx.scene.control.ScrollPane;
 import javafx.scene.control.Slider;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.Tooltip;
+import javafx.scene.input.Clipboard;
+import javafx.scene.input.ClipboardContent;
 import javafx.scene.input.KeyCode;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
@@ -24,7 +26,6 @@ import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
 import javafx.scene.layout.VBox;
 import javafx.scene.text.Text;
-import javafx.scene.text.TextFlow;
 
 /** Вкладка «Чат»: модель в процессе GUI, потоковый ответ, настройки сэмплинга. */
 final class ChatTab extends BorderPane {
@@ -44,7 +45,7 @@ final class ChatTab extends BorderPane {
     private final Slider topP = slider(0.5, 1.0, 0.90, 0.01);
     private final Slider repPenalty = slider(1.0, 1.6, 1.05, 0.01);
     private final Slider maxNew = slider(16, 512, 256, 8);
-    private final TextFlow transcript = new TextFlow();
+    private final VBox transcript = new VBox(8);
     private final ScrollPane scroll = new ScrollPane(transcript);
     private final TextArea input = new TextArea();
     private final Button sendBtn = new Button("Отправить");
@@ -52,7 +53,7 @@ final class ChatTab extends BorderPane {
     private final Button clearBtn = new Button("Новый диалог");
 
     private final List<ChatEngine.Turn> history = new ArrayList<>();
-    private Text currentAnswer;
+    private TextArea currentAnswer;
     private boolean generating;
 
     ChatTab(ProjectPaths paths, ModelCatalog catalog, ChatEngine engine) {
@@ -98,7 +99,7 @@ final class ChatTab extends BorderPane {
 
     private VBox buildCenter() {
         transcript.setPadding(new Insets(10));
-        transcript.setLineSpacing(3);
+        transcript.setFillWidth(true);
         scroll.setFitToWidth(true);
         scroll.setStyle("-fx-background: #0b0f18; -fx-background-color: #0b0f18; -fx-border-color: " + Theme.BORDER + ";");
         transcript.setStyle("-fx-background-color: #0b0f18;");
@@ -246,10 +247,8 @@ final class ChatTab extends BorderPane {
         }
         input.clear();
         history.add(new ChatEngine.Turn(true, q));
-        appendText("Вы: ", "chat-user");
-        appendText(q + "\n", "chat-assistant");
-        appendText("Модель: ", "chat-user");
-        currentAnswer = appendText("", "chat-assistant");
+        addMessage("Вы", q, true);
+        currentAnswer = addMessage("Модель", "", false);
         generating = true;
         sendBtn.setDisable(true);
         stopBtn.setDisable(false);
@@ -279,7 +278,9 @@ final class ChatTab extends BorderPane {
             loadBtn.setDisable(false);
             if (err != null) {
                 Throwable c = err.getCause() != null ? err.getCause() : err;
-                appendText("\n[ошибка генерации: " + c.getMessage() + "]\n", "log-error");
+                Label errLabel = new Label("ошибка генерации: " + c.getMessage());
+                errLabel.getStyleClass().add("red");
+                transcript.getChildren().add(errLabel);
                 history.remove(history.size() - 1);
                 currentAnswer = null;
                 return;
@@ -290,15 +291,79 @@ final class ChatTab extends BorderPane {
             }
             history.add(new ChatEngine.Turn(false, a));
             double sec = (System.nanoTime() - t0) / 1e9;
-            appendText(String.format(Locale.ROOT, "\n   %.1f с\n\n", sec), "chat-meta");
+            Label meta = new Label(String.format(Locale.ROOT, "%.1f с", sec));
+            meta.getStyleClass().add("chat-meta");
+            if (currentAnswer != null && currentAnswer.getParent() instanceof VBox card) {
+                card.getChildren().add(meta);
+            }
             currentAnswer = null;
         }));
     }
 
-    private Text appendText(String s, String style) {
-        Text t = new Text(s);
-        t.getStyleClass().add(style);
-        transcript.getChildren().add(t);
-        return t;
+    /**
+     * Карточка сообщения. Тело — нередактируемый {@link TextArea}: переносы и пробелы модели не схлопываются,
+     * текст можно выделить и скопировать (Ctrl+C или кнопка).
+     */
+    private TextArea addMessage(String role, String body, boolean user) {
+        Label who = new Label(role);
+        who.getStyleClass().add(user ? "chat-user" : "muted");
+        Button copy = new Button("Копировать");
+        TextArea area = bubble(body);
+        copy.setOnAction(_ -> copyText(area.getText(), copy));
+        Region gap = new Region();
+        HBox.setHgrow(gap, Priority.ALWAYS);
+        HBox head = new HBox(8, who, gap, copy);
+        head.setAlignment(Pos.CENTER_LEFT);
+        VBox card = new VBox(4, head, area);
+        card.getStyleClass().add("chat-msg");
+        if (user) {
+            card.getStyleClass().add("chat-msg-user");
+        }
+        transcript.getChildren().add(card);
+        return area;
+    }
+
+    private static TextArea bubble(String body) {
+        TextArea area = new TextArea(body == null ? "" : body);
+        area.setEditable(false);
+        area.setWrapText(true);
+        area.setFocusTraversable(true);
+        area.getStyleClass().add("chat-bubble");
+        area.setMinHeight(Region.USE_PREF_SIZE);
+        area.setMaxHeight(Region.USE_PREF_SIZE);
+        Runnable fit = () -> fitBubble(area);
+        area.textProperty().addListener((_, _, _) -> Platform.runLater(fit));
+        area.widthProperty().addListener((_, _, _) -> Platform.runLater(fit));
+        Platform.runLater(fit);
+        return area;
+    }
+
+    /** Высота по содержимому: переносы модели и перенос по ширине карточки, без внутреннего скролла. */
+    private static void fitBubble(TextArea area) {
+        area.applyCss();
+        String raw = area.getText();
+        Text probe = new Text(raw == null || raw.isEmpty() ? " " : raw);
+        probe.setFont(area.getFont());
+        double wrap = area.getWidth() > 40 ? area.getWidth() - 16 : 480;
+        probe.setWrappingWidth(wrap);
+        double h = Math.max(28, probe.getLayoutBounds().getHeight() + 12);
+        if (Math.abs(area.getPrefHeight() - h) > 1) {
+            area.setPrefHeight(h);
+        }
+    }
+
+    private static void copyText(String text, Button copy) {
+        ClipboardContent content = new ClipboardContent();
+        content.putString(text == null ? "" : text);
+        Clipboard.getSystemClipboard().setContent(content);
+        copy.setText("Скопировано");
+        Thread.ofVirtual().start(() -> {
+            try {
+                Thread.sleep(1200);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+            Platform.runLater(() -> copy.setText("Копировать"));
+        });
     }
 }

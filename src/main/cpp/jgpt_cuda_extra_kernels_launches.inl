@@ -816,25 +816,83 @@ __global__ void sigmoid_kernel(const float* src, float* dst, int n) {
     dst[i] = s;
 }
 
+/** Тот же SplitMix64, что {@code GpuDropout.mix64} (биты Java {@code long}). */
+__device__ __forceinline__ unsigned long long dropout_mix64(unsigned long long z) {
+    z ^= z >> 30;
+    z *= 0xBF58476D1CE4E5B9ULL;
+    z ^= z >> 27;
+    z *= 0x94D049BB133111EBULL;
+    z ^= z >> 31;
+    return z;
+}
+
+/** Тот же mix, что {@code GpuDropout.seedFor(layer, site)} от {@code stepSeed}. */
+__device__ __forceinline__ unsigned long long dropout_seed_for_step(
+        unsigned long long stepSeed, int layer, int site) {
+    unsigned long long h = stepSeed;
+    h ^= (unsigned long long)((long long)layer + 1LL) * 0xC2B2AE3D27D4EB4FULL;
+    h ^= (unsigned long long)((long long)site + 1LL) * 0x165667B19E3779F9ULL;
+    return dropout_mix64(h);
+}
+
 /**
  * Inverted dropout: out = src * mask / (1 - p), mask ~ Bernoulli(1-p).
  *
  * Маска — детерминированная функция (seed, i) (counter-based hash в стиле SplitMix64): тот же seed в backward
  * даёт ту же маску без её хранения; src == dst допустимо (каждый поток трогает только свой элемент).
  */
-__global__ void dropout_kernel(const float* src, float* dst, int n, float p, unsigned long long seed) {
+__device__ __forceinline__ float dropout_keep_scale(int i, float p, unsigned long long seed) {
+    unsigned long long h = seed ^ ((unsigned long long)(unsigned int)i * 0x9E3779B97F4A7C15ULL);
+    h = dropout_mix64(h);
+    float u = (float)(h >> 40) * (1.0f / 16777216.0f); /* 24 старших бита → [0,1) */
+    return (u >= p) ? (1.0f / (1.0f - p)) : 0.0f;
+}
+
+__device__ __forceinline__ void dropout_write_one(
+        const float* src, float* dst, int n, float p, unsigned long long seed) {
     const long long i_ll = jgpt_extra_kernel_linear_idx_ll();
     if (i_ll >= (long long)n) {
         return;
     }
     const int i = (int)i_ll;
-    unsigned long long h = seed ^ ((unsigned long long)(unsigned int)i * 0x9E3779B97F4A7C15ULL);
-    h ^= h >> 30; h *= 0xBF58476D1CE4E5B9ULL;
-    h ^= h >> 27; h *= 0x94D049BB133111EBULL;
-    h ^= h >> 31;
-    float u = (float)(h >> 40) * (1.0f / 16777216.0f); /* 24 старших бита → [0,1) */
-    float scale = (u >= p) ? (1.0f / (1.0f - p)) : 0.0f;
-    dst[i] = src[i] * scale;
+    dst[i] = src[i] * dropout_keep_scale(i, p, seed);
+}
+
+/** dst = residual + dropout(branch). Та же маска, что у {@link #dropout_kernel_from_step_seed}. */
+__global__ void residual_dropout_add_from_step_seed_kernel(
+        float* dst,
+        const float* residual,
+        float* branch,
+        int n,
+        float p,
+        const unsigned long long* stepSeed,
+        int layer,
+        int site,
+        int writeBranch) {
+    const long long i_ll = jgpt_extra_kernel_linear_idx_ll();
+    if (i_ll >= (long long)n) {
+        return;
+    }
+    const int i = (int)i_ll;
+    unsigned long long seed = dropout_seed_for_step(*stepSeed, layer, site);
+    float dropped = branch[i] * dropout_keep_scale(i, p, seed);
+    dst[i] = residual[i] + dropped;
+    if (writeBranch) {
+        branch[i] = dropped;
+    }
+}
+
+__global__ void dropout_kernel(const float* src, float* dst, int n, float p, unsigned long long seed) {
+    dropout_write_one(src, dst, n, p, seed);
+}
+
+/**
+ * Как {@link #dropout_kernel}, но полный seed = mix(stepSeed[0], layer, site).
+ * Указатель на stepSeed стабилен (один cudaMalloc на процесс): CUDA graph запекает pointer, не значение.
+ */
+__global__ void dropout_kernel_from_step_seed(
+        const float* src, float* dst, int n, float p, const unsigned long long* stepSeed, int layer, int site) {
+    dropout_write_one(src, dst, n, p, dropout_seed_for_step(*stepSeed, layer, site));
 }
 
 __global__ void mul_kernel(const float* a, const float* b, float* c, int n) {
@@ -1360,6 +1418,48 @@ __global__ void gelu_bwd_kernel(const float* gOut, const float* inp, float* gIn,
     gIn[i] += gOut[i] * ddx;
 }
 
+__device__ __forceinline__ float sigmoid_clamped_dev(float x) {
+    if (x >= 20.f) {
+        return 1.f;
+    }
+    if (x <= -20.f) {
+        return 0.f;
+    }
+    return 1.f / (1.f + expf(-x));
+}
+
+/** hAct = h1 * silu(gate), silu = gate * sigmoid(gate). Один проход вместо sigmoid + двух mul. */
+__global__ void swiglu_act_kernel(const float* h1, const float* gate, float* hAct, int n) {
+    const long long i_ll = jgpt_extra_kernel_linear_idx_ll();
+    if (i_ll >= (long long)n) {
+        return;
+    }
+    const int i = (int)i_ll;
+    float x = gate[i];
+    float s = sigmoid_clamped_dev(x);
+    hAct[i] = h1[i] * (x * s);
+}
+
+/**
+ * Обратный SwiGLU: dH1 = dHact * silu(gate), dGate = d(silu)/d(gate) * dHact * h1.
+ * Совпадает с multiply_bwd (+=) + sigmoid_bwd (+=) при обнулённых dH1/dGate.
+ */
+__global__ void swiglu_bwd_kernel(
+        const float* dHact, const float* h1, const float* gate, float* dH1, float* dGate, int n) {
+    const long long i_ll = jgpt_extra_kernel_linear_idx_ll();
+    if (i_ll >= (long long)n) {
+        return;
+    }
+    const int i = (int)i_ll;
+    float x = gate[i];
+    float s = sigmoid_clamped_dev(x);
+    float silu = x * s;
+    float go = dHact[i];
+    float dGateSwish = go * h1[i];
+    dH1[i] += go * silu;
+    dGate[i] += dGateSwish * s + dGateSwish * x * s * (1.f - s);
+}
+
 __global__ void sigmoid_bwd_kernel(const float* gOut, const float* inp, float* gIn, int n) {
     const long long i_ll = jgpt_extra_kernel_linear_idx_ll();
     if (i_ll >= (long long)n) {
@@ -1432,7 +1532,7 @@ __global__ void layer_norm_bwd_kernel(const float* gOut, const float* x, const f
 }
 
 __global__ void rms_norm_bwd_kernel(const float* gOut, const float* x, const float* gamma, float eps,
-                                    float* gX, float* gGamma, int outer, int lastDim) {
+                                    float* gX, float* gGamma, const float* residualAdd, int outer, int lastDim) {
     const long long o_ll = jgpt_extra_kernel_linear_idx_ll();
     if (o_ll >= (long long)outer) {
         return;
@@ -1459,7 +1559,11 @@ __global__ void rms_norm_bwd_kernel(const float* gOut, const float* x, const flo
         float xj = x[base + j];
         const ptrdiff_t idx = base + (ptrdiff_t)j;
         atomicAdd(&gGamma[j], gOut[idx] * xj * invRms);
-        gX[idx] += invRms * gamma[j] * gOut[idx] - invRms * invRms * invRms * xj * meanXGrad;
+        float dx = invRms * gamma[j] * gOut[idx] - invRms * invRms * invRms * xj * meanXGrad;
+        if (residualAdd != nullptr) {
+            dx += residualAdd[idx];
+        }
+        gX[idx] += dx;
     }
 }
 
@@ -1471,7 +1575,8 @@ __global__ void rms_norm_bwd_kernel(const float* gOut, const float* x, const flo
 __global__ void rms_norm_bwd_block_kernel(
         const float* __restrict__ gOut, const float* __restrict__ x,
         const float* __restrict__ gamma, float eps,
-        float* __restrict__ gX, float* __restrict__ gGamma, int outer, int lastDim) {
+        float* __restrict__ gX, float* __restrict__ gGamma, const float* __restrict__ residualAdd,
+        int outer, int lastDim) {
     extern __shared__ float smem[];
     const int o = blockIdx.x;
     if (o >= outer) return;
@@ -1510,7 +1615,11 @@ __global__ void rms_norm_bwd_block_kernel(
     for (int j = tid; j < lastDim; j += kSoftmaxBlockDim) {
         const ptrdiff_t idx = rowBase + (ptrdiff_t)j;
         smem_gGamma[j] += gOut[idx] * x[idx] * invRms;
-        gX[idx] += invRms * gamma[j] * gOut[idx] - invRms * invRms * invRms * x[idx] * meanXGrad;
+        float dx = invRms * gamma[j] * gOut[idx] - invRms * invRms * invRms * x[idx] * meanXGrad;
+        if (residualAdd != nullptr) {
+            dx += residualAdd[idx];
+        }
+        gX[idx] += dx;
     }
     __syncthreads();
     
@@ -1523,17 +1632,17 @@ __global__ void rms_norm_bwd_block_kernel(
 static constexpr int kRmsNormBwdBlockThreshold = 64; // block-per-row при lastDim >= этого
 
 static void launch_rms_norm_bwd(const float* gOut, const float* x, const float* gamma, float eps,
-        float* gX, float* gGamma, int outer, int lastDim) {
+        float* gX, float* gGamma, int outer, int lastDim, const float* residualAdd = nullptr) {
     if (lastDim >= kRmsNormBwdBlockThreshold) {
         // smem: kSoftmaxNumWarps*2 floats for reductions + lastDim floats for gGamma staging
         size_t smem = (kSoftmaxNumWarps * 2 + lastDim) * sizeof(float);
         rms_norm_bwd_block_kernel<<<outer, kSoftmaxBlockDim, smem, kTensorCudaStream>>>(
-                gOut, x, gamma, eps, gX, gGamma, outer, lastDim);
+                gOut, x, gamma, eps, gX, gGamma, residualAdd, outer, lastDim);
     } else {
         int threads = jgpt_cuda_get_optimal_block_size();
         int blocks = (outer + threads - 1) / threads;
         rms_norm_bwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(
-                gOut, x, gamma, eps, gX, gGamma, outer, lastDim);
+                gOut, x, gamma, eps, gX, gGamma, residualAdd, outer, lastDim);
     }
     CUDA_KERNEL_CHECK();
 }

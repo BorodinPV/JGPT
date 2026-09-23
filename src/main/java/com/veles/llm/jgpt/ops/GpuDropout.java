@@ -12,9 +12,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * вызывая то же ядро с тем же seed на градиенте ветки. Seed складывается из:
  * <ul>
  *   <li>{@code stepSeed} — меняется на каждый тренировочный forward ({@link #beginTrainingForward()}), одинаков для
- *       forward и backward одного микробатча;</li>
+ *       forward и backward одного микробатча; лежит в стабильном device-буфере, который CUDA graph читает, а не
+ *       запекает значением аргумента кернела;</li>
  *   <li>индекса слоя ({@link #setCurrentLayer(int)}; forward выставляет его в {@code runDecoderLayerResidentEager},
- *       backward — в цикле по слоям);</li>
+ *       backward — в цикле по слоям) — в графе запекается как аргумент узла (граф на слой свой);</li>
  *   <li>сайта внутри блока ({@link #SITE_ATTN}, {@link #SITE_FFN}, {@link #SITE_EMBED}).</li>
  * </ul>
  *
@@ -22,8 +23,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * token+pos. В backward маскируется только градиент ветки (перед Wo/W2), residual проходит без маски.
  *
  * <p>Инференс/eval не трогают этот класс: forward применяет dropout только при {@code devCache != null}
- * (training), backward выполняется только в обучении. Пока dropout активен, decoder CUDA graph в training
- * отключается (seed — аргумент ядра и «запёкся» бы в графе).
+ * (training), backward выполняется только в обучении.
  */
 public final class GpuDropout {
 
@@ -68,10 +68,10 @@ public final class GpuDropout {
 
     /** Новый seed на очередной тренировочный forward; действует до следующего вызова (т.е. на весь backward). */
     public static void beginTrainingForward() {
-        if (stepSeedFrozen) {
-            return;
+        if (!stepSeedFrozen) {
+            stepSeed = mix64(BASE_SEED + forwardCounter.incrementAndGet() * 0x9E3779B97F4A7C15L);
         }
-        stepSeed = mix64(BASE_SEED + forwardCounter.incrementAndGet() * 0x9E3779B97F4A7C15L);
+        TensorOpsGPU.uploadDropoutStepSeed(stepSeed);
     }
 
     private static volatile boolean stepSeedFrozen;
@@ -80,6 +80,7 @@ public final class GpuDropout {
     public static void freezeStepSeedForTests(long seed) {
         stepSeed = seed;
         stepSeedFrozen = true;
+        TensorOpsGPU.uploadDropoutStepSeed(stepSeed);
     }
 
     public static void unfreezeStepSeedForTests() {
@@ -112,7 +113,23 @@ public final class GpuDropout {
         if (p <= 0f) {
             return;
         }
-        TensorOpsGPU.dropoutGpuDevice(buf, buf, n, p, seedFor(currentLayer, site));
+        TensorOpsGPU.dropoutGpuDeviceFromStepSeed(buf, buf, n, p, currentLayer, site);
+    }
+
+    /**
+     * {@code dst = residual + dropout(branch)} одним ядром. {@code false}, если dropout выключен —
+     * вызывающий делает copy + add как раньше.
+     *
+     * @param writeBranch записать дропнутую ветку обратно в {@code branch} (кэш активаций)
+     */
+    public static boolean fusedResidualAdd(
+            GpuFloatBuffer dst, GpuFloatBuffer residual, GpuFloatBuffer branch, int n, int site, boolean writeBranch) {
+        float p = residualProb;
+        if (p <= 0f || n <= 0) {
+            return false;
+        }
+        TensorOpsGPU.residualDropoutAddFromStepSeed(dst, residual, branch, n, p, currentLayer, site, writeBranch);
+        return true;
     }
 
     /** Как {@link #applyResidualBranchInPlace}, но {@code src → dst} (src не изменяется). */
@@ -122,7 +139,7 @@ public final class GpuDropout {
             dst.copyFromDevice(src, n);
             return;
         }
-        TensorOpsGPU.dropoutGpuDevice(src, dst, n, p, seedFor(currentLayer, site));
+        TensorOpsGPU.dropoutGpuDeviceFromStepSeed(src, dst, n, p, currentLayer, site);
     }
 
     /** Embedding dropout (in-place): forward — на сумме token+pos, backward — на градиенте входа стека. */
@@ -131,6 +148,6 @@ public final class GpuDropout {
         if (p <= 0f) {
             return;
         }
-        TensorOpsGPU.dropoutGpuDevice(buf, buf, n, p, seedFor(-1, SITE_EMBED));
+        TensorOpsGPU.dropoutGpuDeviceFromStepSeed(buf, buf, n, p, -1, SITE_EMBED);
     }
 }

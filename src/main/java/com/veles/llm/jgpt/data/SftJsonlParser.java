@@ -13,32 +13,65 @@ public final class SftJsonlParser {
 
     private SftJsonlParser() {}
 
+    public static final class Line {
+        public enum Skip {
+            NONE,
+            UNKNOWN_ROLE,
+            SYSTEM_NOT_PREFIX
+        }
+
+        public final List<SftTurn> turns;
+        public final Skip skip;
+
+        private Line(List<SftTurn> turns, Skip skip) {
+            this.turns = turns;
+            this.skip = skip;
+        }
+
+        static Line ok(List<SftTurn> turns) {
+            return new Line(turns, Skip.NONE);
+        }
+
+        static Line rejected(Skip skip) {
+            return new Line(List.of(), skip);
+        }
+
+        static Line empty() {
+            return new Line(List.of(), Skip.NONE);
+        }
+    }
+
     public static List<SftTurn> parseLine(String line) {
+        return parse(line).turns;
+    }
+
+    /** Пустой {@link Line#skip} — обычный пропуск. Иначе пример выброшен целиком, без переписывания. */
+    public static Line parse(String line) {
         if (line == null || line.isBlank()) {
-            return List.of();
+            return Line.empty();
         }
         Object rootObj = SftJson.parse(line);
         Map<String, Object> root = SftJson.asObject(rootObj);
         if (root == null) {
-            return List.of();
+            return Line.empty();
         }
         String answerLang = SftJson.asString(root.get("answer_lang"));
         if (answerLang != null && !answerLang.isBlank() && !"ru".equalsIgnoreCase(answerLang.trim())) {
-            return List.of();
+            return Line.empty();
         }
-        List<SftTurn> fromMsgs = turnsFromArray(root.get("messages"));
-        if (fromMsgs.size() >= 2) {
+        Line fromMsgs = turnsFromArray(root.get("messages"));
+        if (fromMsgs.skip != Line.Skip.NONE || fromMsgs.turns.size() >= 2) {
             return fromMsgs;
         }
-        List<SftTurn> fromConv = turnsFromArray(root.get("conversation"));
-        if (fromConv.size() >= 2) {
+        Line fromConv = turnsFromArray(root.get("conversation"));
+        if (fromConv.skip != Line.Skip.NONE || fromConv.turns.size() >= 2) {
             return fromConv;
         }
-        List<SftTurn> fromConversations = turnsFromArray(root.get("conversations"));
-        if (fromConversations.size() >= 2) {
+        Line fromConversations = turnsFromArray(root.get("conversations"));
+        if (fromConversations.skip != Line.Skip.NONE || fromConversations.turns.size() >= 2) {
             return fromConversations;
         }
-        return turnsFromAlpaca(root);
+        return Line.ok(turnsFromAlpaca(root));
     }
 
     public static String plainText(List<SftTurn> turns) {
@@ -81,13 +114,14 @@ public final class SftJsonlParser {
         return t;
     }
 
-    private static List<SftTurn> turnsFromArray(Object arrObj) {
+    private static Line turnsFromArray(Object arrObj) {
         List<Object> arr = SftJson.asArray(arrObj);
         if (arr == null || arr.isEmpty()) {
-            return List.of();
+            return Line.empty();
         }
         List<SftTurn> out = new ArrayList<>(arr.size());
         List<String> systems = new ArrayList<>();
+        boolean started = false;
         for (Object item : arr) {
             Map<String, Object> m = SftJson.asObject(item);
             if (m == null) {
@@ -101,20 +135,24 @@ public final class SftJsonlParser {
                 continue;
             }
             if (roleRaw != null && "system".equals(roleRaw.trim().toLowerCase(Locale.ROOT))) {
+                if (started) {
+                    return Line.rejected(Line.Skip.SYSTEM_NOT_PREFIX);
+                }
                 systems.add(content);
                 continue;
             }
             SftTurn.Role role = mapRole(roleRaw);
             if (role == null) {
-                continue;
+                return Line.rejected(Line.Skip.UNKNOWN_ROLE);
             }
+            started = true;
             out.add(new SftTurn(role, content));
         }
         if (!systems.isEmpty() && !out.isEmpty() && out.get(0).role == SftTurn.Role.USER) {
             String sys = String.join("\n", systems);
             out.set(0, new SftTurn(SftTurn.Role.USER, sys + "\n" + out.get(0).content));
         }
-        return dropLeadingAssistant(out);
+        return Line.ok(dropLeadingAssistant(out));
     }
 
     private static List<SftTurn> dropLeadingAssistant(List<SftTurn> turns) {

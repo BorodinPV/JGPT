@@ -107,6 +107,27 @@ public final class TensorOps {
                 }
             }
         }
+        boolean checkpointInputs = false;
+        if (cachesPerLayer != null) {
+            for (BlockActivationCacheDevice c : cachesPerLayer) {
+                if (c != null && c.inputsOnly()) {
+                    checkpointInputs = true;
+                    break;
+                }
+            }
+        }
+        if (checkpointInputs && TensorOpsGPU.flashAttentionSupportsHeadDim(dModel / numHeads)) {
+            /*
+             * Пересчёт не пишет Q/K/V/O в кэш слоя, Flash идёт через workspace half. Выделить до cudaStreamBeginCapture,
+             * иначе malloc попадёт внутрь графа.
+             */
+            int dHead = dModel / numHeads;
+            int headFloats = Math.multiplyExact(Math.multiplyExact(Math.multiplyExact(batch, numHeads), seqLen), dHead);
+            synchronized (aw.exclusiveUseLock()) {
+                aw.ensureHalfHeads(headFloats);
+                aw.ensureFlashLse(Math.multiplyExact(Math.multiplyExact(batch, numHeads), seqLen));
+            }
+        }
         TensorOpsGPU.decoderGraphPrewarmDeviceOps(batch, seqLen, dModel, numHeads, dIntermediate);
     }
 
@@ -1548,7 +1569,8 @@ public final class TensorOps {
         int headFloats = Math.multiplyExact(Math.multiplyExact(Math.multiplyExact(batch, numHeads), seqLen), dHead);
         boolean useFlash = TensorOpsGPU.flashAttentionSupportsHeadDim(dHead);
         int probFloats = useFlash ? 0 : Math.multiplyExact(Math.multiplyExact(batch * numHeads, seqLen), seqLen);
-        GpuFloatBuffer probsWrite = (!useFlash && devCache != null) ? devCache.attnProbsWriteBufferAsFloat(probFloats) : null;
+        boolean storeActs = devCache != null && !devCache.inputsOnly();
+        GpuFloatBuffer probsWrite = (!useFlash && storeActs) ? devCache.attnProbsWriteBufferAsFloat(probFloats) : null;
         GpuAttentionResidentWorkspace ws = GpuAttentionResidentWorkspace.local();
         synchronized (ws.exclusiveUseLock()) {
             ws.ensure(rows, dModel);
@@ -1575,6 +1597,8 @@ public final class TensorOps {
                     false);
             if (devCache != null) {
                 devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.X_IN, xInDevice, plane);
+            }
+            if (storeActs) {
                 devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.ATTN_Q_HEADS, ws.getConcatFlat(), headFloats);
                 devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.ATTN_K_HEADS, ws.getAttnOut(), headFloats);
                 devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.ATTN_V_HEADS, ws.getQ(), headFloats);
@@ -1582,10 +1606,10 @@ public final class TensorOps {
             }
             int bAttn = batch * numHeads;
             if (useFlash) {
-                GpuFloatBuffer lseDev = devCache != null ? devCache.attnLseBuffer() : ws.ensureFlashLse(bAttn * seqLen);
+                GpuFloatBuffer lseDev = storeActs ? devCache.attnLseBuffer() : ws.ensureFlashLse(bAttn * seqLen);
                 boolean halfOk = tryFlashAttentionForwardPackedHalf(
                         ws,
-                        devCache,
+                        storeActs ? devCache : null,
                         lseDev,
                         bAttn,
                         seqLen,
@@ -1605,7 +1629,7 @@ public final class TensorOps {
                             dHead,
                             scale,
                             numHeads);
-                    if (devCache != null) {
+                    if (storeActs) {
                         devCache.copySlotFromDeviceFloat(
                                 BlockActivationCacheDevice.SlotId.ATTN_OUT_HEADS, ws.getK(), headFloats);
                     }
@@ -1632,24 +1656,33 @@ public final class TensorOps {
                         dHead,
                         scale,
                         TensorOpsGPU.useFp16Matmul());
-                if (devCache != null) {
+                if (storeActs) {
                     devCache.storeAttnProbsFromFloatStagingIfFp16(probsWrite, probFloats);
                 }
             }
             TensorOpsGPU.concatHeadsGpuDevice(ws.getK(), ws.getConcatFlat(), batch, numHeads, seqLen, dHead);
-            if (devCache != null) {
+            if (storeActs) {
                 devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.ATTN_CONCAT, ws.getConcatFlat(), plane);
             }
             TensorOpsGPU.matmulGpuDeviceEx(
                     ws.getConcatFlat(), woB, ws.getAttnOut(), rows, dModel, dModel, false, false);
+            boolean attnResidualFused = false;
             if (devCache != null) {
                 // Residual dropout на ветке attention (только training); backward маскирует grad перед Wo тем же seed.
-                GpuDropout.applyResidualBranchInPlace(ws.getAttnOut(), plane, GpuDropout.SITE_ATTN);
-                devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.ATTN_OUT, ws.getAttnOut(), plane);
+                attnResidualFused = GpuDropout.fusedResidualAdd(
+                        xRes1Out, xInDevice, ws.getAttnOut(), plane, GpuDropout.SITE_ATTN, storeActs);
+                if (!attnResidualFused) {
+                    GpuDropout.applyResidualBranchInPlace(ws.getAttnOut(), plane, GpuDropout.SITE_ATTN);
+                }
+                if (storeActs) {
+                    devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.ATTN_OUT, ws.getAttnOut(), plane);
+                }
             }
-            xRes1Out.copyFromDevice(xInDevice, plane);
-            TensorOpsGPU.accumulateAddGpuDevice(xRes1Out, ws.getAttnOut(), plane);
-            if (devCache != null) {
+            if (!attnResidualFused) {
+                xRes1Out.copyFromDevice(xInDevice, plane);
+                TensorOpsGPU.accumulateAddGpuDevice(xRes1Out, ws.getAttnOut(), plane);
+            }
+            if (storeActs) {
                 devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.X_RES1, xRes1Out, plane);
             }
         }
@@ -1719,20 +1752,28 @@ public final class TensorOps {
             TensorOpsGPU.multiplyGpuDevice(ws.getH1(), ws.getGateSwish(), ws.getHAct(), rows * dInt);
             TensorOpsGPU.matmulGpuDeviceEx(
                     ws.getHAct(), w2Gpu, ws.getFfnOut(), rows, dInt, dModel, false, false);
+            boolean storeFfnActs = devCache != null && !devCache.inputsOnly();
+            boolean ffnResidualFused = false;
             if (devCache != null) {
                 // Residual dropout на ветке FFN (только training); backward маскирует grad перед W2 тем же seed.
-                GpuDropout.applyResidualBranchInPlace(ws.getFfnOut(), plane, GpuDropout.SITE_FFN);
+                ffnResidualFused = GpuDropout.fusedResidualAdd(
+                        blockOutDevice, ws.getXRes1(), ws.getFfnOut(), plane, GpuDropout.SITE_FFN, storeFfnActs);
+                if (!ffnResidualFused) {
+                    GpuDropout.applyResidualBranchInPlace(ws.getFfnOut(), plane, GpuDropout.SITE_FFN);
+                }
             }
-            ws.getOut().copyFromDevice(ws.getXRes1(), plane);
-            TensorOpsGPU.accumulateAddGpuDevice(ws.getOut(), ws.getFfnOut(), plane);
-            if (devCache != null) {
+            if (!ffnResidualFused) {
+                ws.getOut().copyFromDevice(ws.getXRes1(), plane);
+                TensorOpsGPU.accumulateAddGpuDevice(ws.getOut(), ws.getFfnOut(), plane);
+                blockOutDevice.copyFromDevice(ws.getOut(), plane);
+            }
+            if (devCache != null && !devCache.inputsOnly()) {
                 devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.X_NORM2, ws.getXNorm2(), plane);
                 devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.FFN_OUT, ws.getFfnOut(), plane);
                 devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.FFN_H1, ws.getH1(), ffnMid);
                 devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.FFN_GATE, ws.getGate(), ffnMid);
             }
-            blockOutDevice.copyFromDevice(ws.getOut(), plane);
-            if (devCache != null) {
+            if (devCache != null && !devCache.inputsOnly()) {
                 devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.X_OUT, blockOutDevice, plane);
             }
         }

@@ -293,12 +293,16 @@ JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_cudaGraphExecLau
     cudaStreamCaptureStatus capBefore = cudaStreamCaptureStatusNone;
     (void) cudaStreamGetCaptureInfo(kTensorCudaStream, &capBefore, nullptr);
     /*
-     * Синхронизация потока перед replay: без неё отложенная ошибка с предыдущих kernel/cuBLAS на том же stream
-     * иногда проявляется как cudaGraphLaunch → cudaErrorInvalidValue (code 1), хотя streamCapture=none.
-     * Отключить: env JGPT_DECODER_CUDA_GRAPH_NO_PRELAUNCH_SYNC=1 (после проверки на своём стенде).
+     * Барьер перед replay выключен: тот же stream и так упорядочивает ядра.
+     * Отложенная ошибка cuBLAS иногда выглядит как cudaErrorInvalidValue — тогда один sync и повтор.
+     * Три таких промаха подряд включают барьер до конца процесса.
+     * Вернуть барьер всегда: JGPT_DECODER_CUDA_GRAPH_NO_PRELAUNCH_SYNC=0.
      */
+    static int s_graph_invalid_retries = 0;
+    static int s_graph_force_prelaunch_sync = 0;
     int syn_pre_code = -1;
-    if (!jgpt_cuda_env_decoder_graph_no_prelaunch_sync()) {
+    bool skip_pre_sync = jgpt_cuda_env_decoder_graph_no_prelaunch_sync() && !s_graph_force_prelaunch_sync;
+    if (!skip_pre_sync) {
         cudaError_t syn = cudaStreamSynchronize(kTensorCudaStream);
         syn_pre_code = static_cast<int>(syn);
         if (syn != cudaSuccess) {
@@ -312,6 +316,23 @@ JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_cudaGraphExecLau
     cudaGraphExec_t exec = reinterpret_cast<cudaGraphExec_t>(static_cast<uintptr_t>(execPtr));
     jgpt_decoder_graph_mem_probe_log("preGraphLaunch");
     cudaError_t e = cudaGraphLaunch(exec, kTensorCudaStream);
+    if (e == cudaErrorInvalidValue && skip_pre_sync) {
+        s_graph_invalid_retries++;
+        fprintf(
+                stderr,
+                "cudaGraphLaunch InvalidValue without prelaunch sync (retry %d); one sync then relaunch\n",
+                s_graph_invalid_retries);
+        (void) cudaStreamSynchronize(kTensorCudaStream);
+        (void) cudaGetLastError();
+        syn_pre_code = 0;
+        e = cudaGraphLaunch(exec, kTensorCudaStream);
+        if (s_graph_invalid_retries >= 3) {
+            s_graph_force_prelaunch_sync = 1;
+            fprintf(stderr, "cudaGraphLaunch InvalidValue x3: prelaunch sync stays on for this process\n");
+        }
+    } else if (e == cudaSuccess) {
+        s_graph_invalid_retries = 0;
+    }
     if (e == cudaErrorMemoryAllocation) {
         /*
          * Первый launch после instantiate иногда даёт OOM при забитом пуле/отложенных free на других stream —
@@ -356,15 +377,8 @@ JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_cudaGraphExecLau
         jgpt_decoder_graph_mem_probe_log("postGraphLaunchFail");
         return JNI_FALSE;
     }
-#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
-    {
-        int dev_la = 0;
-        if (cudaGetDevice(&dev_la) == cudaSuccess) {
-            (void) cudaDeviceGraphMemTrim(dev_la);
-        }
-    }
-#endif
-    jgpt_cuda_trim_mem_pools_best_effort("postGraphLaunchOk");
+    /* Trim пула и graph-memory после каждого успешного launch синхронизирует устройство и отдаёт кэш драйверу.
+     * Он остаётся на OOM-retry и на destroy. */
     jgpt_decoder_graph_mem_probe_log("postGraphLaunchOk");
     return JNI_TRUE;
 }

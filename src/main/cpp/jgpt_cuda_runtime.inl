@@ -45,13 +45,17 @@ extern "C" cudaStream_t jgpt_cuda_stream_handle(void) {
 static thread_local int g_jgpt_last_cuda_graph_launch_err = 0;
 
 
-/** Env {@code JGPT_DECODER_CUDA_GRAPH_NO_PRELAUNCH_SYNC=1}: не вызывать {@code cudaStreamSynchronize} перед {@code cudaGraphLaunch} (быстрее; риск cudaErrorInvalidValue). */
+/**
+ * По умолчанию перед {@code cudaGraphLaunch} нет {@code cudaStreamSynchronize}.
+ * {@code JGPT_DECODER_CUDA_GRAPH_NO_PRELAUNCH_SYNC=0} возвращает старый барьер.
+ * {@code =1} или пусто — без барьера. При {@code cudaErrorInvalidValue} launch повторяется один раз после sync.
+ */
 static bool jgpt_cuda_env_decoder_graph_no_prelaunch_sync(void) {
     const char* v = std::getenv("JGPT_DECODER_CUDA_GRAPH_NO_PRELAUNCH_SYNC");
-    if (v == nullptr || v[0] == '\0') {
+    if (v != nullptr && strcmp(v, "0") == 0) {
         return false;
     }
-    return strcmp(v, "1") == 0;
+    return true;
 }
 
 /** Env {@code JGPT_DECODER_GRAPH_MEM_PROBE=1}: stderr + NDJSON {@code cudaMemGetInfo} в точках capture/launch графа декодера. */

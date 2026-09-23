@@ -269,7 +269,12 @@ final class LlmTrainerOptimizerStep {
                 }
             }
         }
-        t.model.clearSampledTrainLossGrad();
+        if (LlmTrainerCrossEntropy.usesDeviceCeWindow(t)) {
+            /* Буфер ∂logits живёт между окнами: следующий CE его перезаписывает. cudaFree здесь резал бы стрим. */
+            t.model.releaseSampledTrainLossBinding();
+        } else {
+            t.model.clearSampledTrainLossGrad();
+        }
         if (logits.hasGrad()) {
             logits.zeroGrad();
         }

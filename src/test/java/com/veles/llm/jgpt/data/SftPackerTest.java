@@ -245,4 +245,109 @@ class SftPackerTest {
         }
         assertTrue(sawAsstTok);
     }
+
+    @Test
+    void targetShiftPredictsNextSupervisedToken() {
+        int bos = 2;
+        int user = 4;
+        int a = 10;
+        int asst = 5;
+        int b = 11;
+        int eos = 3;
+        SftExampleEncoder.Encoded ex =
+                new SftExampleEncoder.Encoded(
+                        new int[] {bos, user, a, asst, b, eos},
+                        new boolean[] {false, false, false, true, true, true});
+        List<SftWindowPacker.Window> windows = SftWindowPacker.packOnePerWindow(List.of(ex), 5, 0);
+        assertEquals(1, windows.size());
+        int[] targets = windows.get(0).targets;
+        assertEquals(5, targets.length);
+        assertEquals(SftWindowPacker.IGNORE_TARGET, targets[0]);
+        assertEquals(SftWindowPacker.IGNORE_TARGET, targets[1]);
+        assertEquals(asst, targets[2]);
+        assertEquals(b, targets[3]);
+        assertEquals(eos, targets[4]);
+    }
+
+    @Test
+    void oversizeExampleIsDroppedNotTailCut() {
+        SftExampleEncoder.Encoded ex =
+                new SftExampleEncoder.Encoded(
+                        new int[] {2, 4, 7, 5, 3}, new boolean[] {false, false, false, true, true});
+        assertTrue(SftWindowPacker.pack(List.of(ex), 2, 0).isEmpty());
+    }
+
+    @Test
+    void unknownRoleAndMidSystemRejectTheExample() {
+        SftJsonlParser.Line tool =
+                SftJsonlParser.parse(
+                        "{\"messages\":[{\"role\":\"user\",\"content\":\"A\"},{\"role\":\"tool\",\"content\":\"T\"},{\"role\":\"assistant\",\"content\":\"B\"}]}");
+        assertEquals(SftJsonlParser.Line.Skip.UNKNOWN_ROLE, tool.skip);
+        assertTrue(tool.turns.isEmpty());
+
+        SftJsonlParser.Line mid =
+                SftJsonlParser.parse(
+                        "{\"messages\":[{\"role\":\"user\",\"content\":\"A\"},{\"role\":\"system\",\"content\":\"позже\"},{\"role\":\"assistant\",\"content\":\"B\"}]}");
+        assertEquals(SftJsonlParser.Line.Skip.SYSTEM_NOT_PREFIX, mid.skip);
+        assertTrue(mid.turns.isEmpty());
+    }
+
+    @Test
+    void longDialogSplitsOnUserTurns() {
+        BPETokenizer tok = BPETokenizer.train(List.of("альфа бета гамма дельта"), 120, false);
+        List<SftTurn> turns =
+                List.of(
+                        new SftTurn(SftTurn.Role.USER, "альфа"),
+                        new SftTurn(SftTurn.Role.ASSISTANT, "бета"),
+                        new SftTurn(SftTurn.Role.USER, "гамма"),
+                        new SftTurn(SftTurn.Role.ASSISTANT, "дельта"));
+        int onePair =
+                Math.max(
+                        SftExampleEncoder.encode(tok, turns.subList(0, 2)).tokens.length,
+                        SftExampleEncoder.encode(tok, turns.subList(2, 4)).tokens.length);
+        List<SftExampleEncoder.Encoded> parts = SftExampleEncoder.encodeFitting(tok, turns, onePair);
+        assertTrue(parts.size() >= 2);
+        for (SftExampleEncoder.Encoded p : parts) {
+            assertTrue(p.tokens.length <= onePair);
+            assertEquals(tok.bosId(), p.tokens[0]);
+            assertEquals(tok.userId(), p.tokens[1]);
+            assertEquals(tok.eosId(), p.tokens[p.tokens.length - 1]);
+            assertTrue(p.supervised[p.supervised.length - 1]);
+            assertTrue(!p.supervised[0]);
+            assertTrue(!p.supervised[1]);
+        }
+    }
+
+    @Test
+    void longAnswerKeepsUserAndAssistantHeader() {
+        BPETokenizer tok = BPETokenizer.train(List.of("альфа бета"), 80, false);
+        String body = "альфа ".repeat(40);
+        List<SftTurn> turns =
+                List.of(
+                        new SftTurn(SftTurn.Role.USER, "бета"),
+                        new SftTurn(SftTurn.Role.ASSISTANT, body));
+        SftExampleEncoder.Encoded full = SftExampleEncoder.encode(tok, turns);
+        int max = Math.max(12, full.tokens.length / 2);
+        List<SftExampleEncoder.Encoded> parts = SftExampleEncoder.encodeFitting(tok, turns, max);
+        assertTrue(parts.size() >= 2);
+        for (int i = 0; i < parts.size(); i++) {
+            SftExampleEncoder.Encoded p = parts.get(i);
+            assertTrue(p.tokens.length <= max);
+            assertEquals(tok.bosId(), p.tokens[0]);
+            assertEquals(tok.userId(), p.tokens[1]);
+            boolean sawAsst = false;
+            for (int id : p.tokens) {
+                if (id == tok.assistantId()) {
+                    sawAsst = true;
+                    break;
+                }
+            }
+            assertTrue(sawAsst);
+            boolean last = i == parts.size() - 1;
+            assertEquals(last, p.tokens[p.tokens.length - 1] == tok.eosId());
+            if (last) {
+                assertTrue(p.supervised[p.supervised.length - 1]);
+            }
+        }
+    }
 }

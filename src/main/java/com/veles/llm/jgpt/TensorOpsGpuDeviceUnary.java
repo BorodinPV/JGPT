@@ -65,6 +65,23 @@ final class TensorOpsGpuDeviceUnary {
         TensorOpsGPU.dropoutGPUDevice(src.devicePointer(), dst.devicePointer(), n, p, seed);
     }
 
+    /**
+     * Как {@link #dropoutGpuDevice}, но seed = mix(device {@code stepSeed}, layer, site). Pointer на stepSeed
+     * стабилен — CUDA graph запекает его, не значение.
+     */
+    static void dropoutGpuDeviceFromStepSeed(
+            GpuFloatBuffer src, GpuFloatBuffer dst, int n, float p, int layer, int site) {
+        if (n <= 0) {
+            throw new IllegalArgumentException("n must be positive");
+        }
+        if (!(p > 0f) || !(p < 1f)) {
+            throw new IllegalArgumentException("dropout p must be in (0,1): " + p);
+        }
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(src, "src"), n, "src");
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(dst, "dst"), n, "dst");
+        TensorOpsGPU.dropoutGPUDeviceFromStepSeed(src.devicePointer(), dst.devicePointer(), n, p, layer, site);
+    }
+
     static void multiplyBackwardGpuDevice(
             GpuFloatBuffer gOut, GpuFloatBuffer a, GpuFloatBuffer b, GpuFloatBuffer gA, GpuFloatBuffer gB, int n) {
         if (n <= 0) {

@@ -15,6 +15,7 @@ import com.veles.llm.jgpt.util.DebugGpuTrain;
 import com.veles.llm.jgpt.util.LogFmt;
 
 import java.io.IOException;
+import java.nio.IntBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -35,9 +36,10 @@ import org.slf4j.LoggerFactory;
  * по валидным токенам ({@code × windowDenom / N_valid}); неполная группа в конце эпохи покрывается тем же
  * rescale (отдельная поправка {@code accum / r} не нужна).
  *
- * <p><b>Скаляр CE:</b> все ветки loss+∂logits возвращают <em>среднее</em> по валидным токенам микробатча.
- * Лог шага — token-mean по окну. Множитель для ∂logits: {@code lossScale / (batch × seq × accum)}
- * (см. {@link LlmTrainerCrossEntropy#ceFusedGradScaleOverTotal()}).
+ * <p><b>Скаляр CE:</b> host и sync-device ветки возвращают среднее по валидным токенам микробатча.
+ * Full-vocab device путь горячего цикла копит сумму {@code -log p} и число токенов на GPU и читает их
+ * один раз на окно accumulation. Лог шага — token-mean по окну. Множитель для ∂logits:
+ * {@code lossScale / (batch × seq × accum)} (см. {@link LlmTrainerCrossEntropy#ceFusedGradScaleOverTotal()}).
  */
 public final class LLMTrainer {
 
@@ -121,6 +123,7 @@ public final class LLMTrainer {
             ceTargetsDevice = null;
             ceTargetsCapRows = 0;
         }
+        LlmTrainerCrossEntropy.freeCeTargetRing(this);
         if (sampledCandidateIdsDevice != null) {
             sampledCandidateIdsDevice.close();
             sampledCandidateIdsDevice = null;
@@ -228,9 +231,9 @@ public final class LLMTrainer {
     final boolean fp16Matmul;
 
     /**
-     * {@code JGPT_CE_ASYNC}: CE в поток ставит kernel и D2H скаляра; вызывающий делает барьер перед
-     * {@link GPTModel#backward} (готовность ∂logits) и после backward (готовность параметрических ∂ перед clip/step),
-     * затем читает loss из pinned host (см. {@code train()}).
+     * {@code JGPT_CE_ASYNC}: только тестовый harness (старый per-micro async CE с двумя sync).
+     * Горячий цикл full-vocab device CE этот флаг не смотрит: цели уходят H2D async, loss копится на GPU,
+     * один sync и D2H — на границе окна accumulation.
      */
     final boolean ceAsyncDevice;
     /** {@code JGPT_FP16_DYNAMIC_RESET_EACH_EPOCH}: сброс loss scale в начале каждой эпохи. */
@@ -240,10 +243,15 @@ public final class LLMTrainer {
     int overflowLogPlannedStepKey = -1;
     int overflowSkipRepeatCount;
 
-    /** Переиспользуемый device-буфер int32 для CE (device logits path). */
+    /** Переиспользуемый device-буфер int32 для CE (device logits path). Один: копии идут в один стрим. */
     GpuIntBuffer ceTargetsDevice;
     int ceTargetsCapRows;
     int[] ceHostTargetScratch;
+    /** Pinned host-кольцо целей, длина = accumulation steps. Слот живёт до sync окна. */
+    long[] ceTargetHostPinned;
+    IntBuffer[] ceTargetHostView;
+    int ceTargetRingSlots;
+    int ceTargetRingRows;
     GpuIntBuffer sampledCandidateIdsDevice;
     int sampledCandidateIdsCapElems;
     GpuFloatBuffer sampledCandidateLogitsDevice;
@@ -373,14 +381,15 @@ public final class LLMTrainer {
                 LlmTrainerEnvUtils.readBooleanEnv("JGPT_FP16_DYNAMIC_RESET_EACH_EPOCH", false);
         boolean ceAsyncEnv = LlmTrainerEnvUtils.readBooleanEnv("JGPT_CE_ASYNC", false);
         this.ceAsyncDevice = ceAsyncEnv;
+        if (!config.usesSampledTrainLoss() && config.deviceLogitsTrainStep) {
+            log.info(
+                    "{} CE: H2D целей без sync, сумма loss на GPU, один D2H на окно accumulation (перед clip)",
+                    LogFmt.badge("LOSS"));
+        }
         if (ceAsyncDevice) {
             log.info(
-                    "JGPT_CE_ASYNC: enqueue CE + D2H loss; synchronizeStream до backward (∂logits ready) "
-                            + "и после backward (градиенты ready перед optimizer step); loss читается из pinned host.");
-        }
-        if (ceAsyncDevice && fp16Matmul) {
-            log.info(
-                    "JGPT_CE_ASYNC + FP16 matmul: pinned CE staging thread-local в native; один обучающий поток на GPU stream.");
+                    "JGPT_CE_ASYNC=1: горячий цикл full-vocab CE этот флаг не использует; "
+                            + "он оставлен для тестового harness (старые два sync на microbatch).");
         }
         if (fp16Matmul && dynamicLossScaler != null) {
             log.info(
@@ -922,17 +931,16 @@ public final class LLMTrainer {
                 } else {
                     logits = model.forward(batch.input, true, config.useGpuResident);
                 }
-                if (TensorTrainingPerfEnv.enabled() && TensorOpsGPU.isGpuAvailable()) {
-                    /* Честное разбиение PERF: весь GPU-forward до барьера входит в «прямой»; на скорость шага не влияет. */
+                boolean pipeCe = LlmTrainerCrossEntropy.usesDeviceCeWindow(this);
+                if (TensorTrainingPerfEnv.enabled() && TensorOpsGPU.isGpuAvailable() && !pipeCe) {
+                    /* Честное разбиение PERF. На оконном CE этот sync разрезал бы очередь между forward и backward. */
                     TensorOpsGPU.synchronizeStream();
                 }
                 long t1 = profile ? System.nanoTime() : 0L;
                 int microRows = batch.input.getShape()[0] * batch.input.getShape()[1];
-                float loss;
-                if (ceAsyncDevice && !config.usesSampledTrainLoss() && config.deviceLogitsTrainStep && model.hasDeviceLogitsBuffers()) {
-                    LlmTrainerCrossEntropy.applyCrossEntropyLossAndGradDeviceAsync(this, logits, batch.target);
-                    /* Async CE: kernel пишет ∂logits на device и D2H скаляра loss — до backward нужен барьер. */
-                    TensorOpsGPU.synchronizeStream();
+                if (pipeCe) {
+                    LlmTrainerCrossEntropy.enqueueDeviceCeWindow(
+                            this, logits, batch.target, microInAccum == 1, microInAccum - 1);
                     long t3 = profile ? System.nanoTime() : 0L;
                     model.backward(
                             logits,
@@ -941,9 +949,6 @@ public final class LLMTrainer {
                                     && model.isGpuResident()
                                     && gpuTrainableParamGradsKnownClean
                                     && microInAccum == 1);
-                    /* Backward ставит GPU kernels; перед clip/overflow-check нужен барьер готовности ∂. */
-                    TensorOpsGPU.synchronizeStream();
-                    loss = TensorOpsGPU.crossEntropySoftmaxGradLossGpuDeviceReadPendingFromHost();
                     long t4 = profile ? System.nanoTime() : 0L;
                     if (profile) {
                         accFwdNs += t1 - t0;
@@ -951,7 +956,7 @@ public final class LLMTrainer {
                         accBwdNs += t4 - t3;
                     }
                 } else {
-                    loss = LlmTrainerCrossEntropy.applyTrainLossAndGrad(this, logits, batch.target);
+                    float loss = LlmTrainerCrossEntropy.applyTrainLossAndGrad(this, logits, batch.target);
                     long t3 = profile ? System.nanoTime() : 0L;
                     model.backward(
                             logits,
@@ -966,17 +971,23 @@ public final class LLMTrainer {
                         accLossCeNs += t3 - t1;
                         accBwdNs += t4 - t3;
                     }
-                }
-                int nValid = LlmTrainerCrossEntropy.validCountFromScratch(this, microRows);
-                accumValidTokens += nValid;
-                if (nValid > 0 && Float.isFinite(loss)) {
-                    accumWeightedLoss += loss * (float) nValid;
+                    int nValid = LlmTrainerCrossEntropy.validCountFromScratch(this, microRows);
+                    accumValidTokens += nValid;
+                    if (nValid > 0 && Float.isFinite(loss)) {
+                        accumWeightedLoss += loss * (float) nValid;
+                    }
                 }
 
                 boolean shouldStep =
                         microInAccum >= config.accumulationSteps || lastBatchOfEpoch;
                 if (!shouldStep) {
                     continue;
+                }
+                if (pipeCe) {
+                    float[] ceWin = TensorOpsGPU.ceLossWindowRead();
+                    long valid = Math.round(ceWin[1]);
+                    accumValidTokens = valid > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) valid;
+                    accumWeightedLoss = ceWin[0];
                 }
 
                 int windowDenom = LlmTrainerCrossEntropy.accumWindowTokenDenom(config);

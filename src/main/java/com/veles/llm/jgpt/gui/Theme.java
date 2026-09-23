@@ -107,9 +107,19 @@ final class Theme {
             .scroll-bar .increment-arrow, .scroll-bar .decrement-arrow { -fx-background-color: %MUTED%; }
             .split-pane { -fx-background-color: %BG%; }
             .split-pane .split-pane-divider { -fx-background-color: %BORDER%; -fx-padding: 0 1 0 1; }
-            .chat-user { -fx-fill: %CYAN%; -fx-font-weight: bold; }
-            .chat-assistant { -fx-fill: %TEXT%; }
-            .chat-meta { -fx-fill: %MUTED%; -fx-font-size: 11px; }
+            .chat-user { -fx-text-fill: %CYAN%; -fx-font-weight: bold; }
+            .chat-meta { -fx-text-fill: %MUTED%; -fx-font-size: 11px; }
+            .chat-msg { -fx-background-color: #121826; -fx-background-radius: 8; -fx-border-color: %BORDER%;
+                        -fx-border-radius: 8; -fx-padding: 8 10 8 10; }
+            .chat-msg-user { -fx-border-color: #1a4a55; }
+            .text-area.chat-bubble { -fx-background-color: transparent; -fx-background-insets: 0; -fx-background-radius: 0;
+                        -fx-border-color: transparent; -fx-border-width: 0; -fx-padding: 0;
+                        -fx-font-family: "Cascadia Mono", Consolas, monospace; -fx-font-size: 13px;
+                        -fx-focus-color: transparent; -fx-faint-focus-color: transparent; }
+            .text-area.chat-bubble .content { -fx-background-color: transparent; -fx-padding: 0; }
+            .text-area.chat-bubble .scroll-pane { -fx-background-color: transparent; -fx-padding: 0; }
+            .text-area.chat-bubble .scroll-bar { -fx-opacity: 0; -fx-pref-width: 0; -fx-pref-height: 0; -fx-padding: 0; }
+            .text-area.chat-bubble:focused { -fx-background-color: transparent; -fx-border-color: transparent; }
             .tooltip { -fx-background-color: #1e2637; -fx-text-fill: %TEXT%; -fx-border-color: %BORDER%; }
             .dialog-pane { -fx-background-color: %CARD%; }
             .dialog-pane .label, .dialog-pane .content { -fx-text-fill: %TEXT%; }

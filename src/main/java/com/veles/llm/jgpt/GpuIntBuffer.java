@@ -182,6 +182,19 @@ public final class GpuIntBuffer implements AutoCloseable {
         nativeClear(devicePtr, numInts);
     }
 
+    /**
+     * H2D из pinned host без {@code cudaStreamSynchronize}. Память {@code hostPtr} нельзя перезаписывать, пока
+     * копия в {@code kTensorCudaStream} не завершится (другой слот кольца или sync на границе accumulation).
+     */
+    public void copyFromPinnedAsync(long hostPtr, int len) {
+        checkOpen();
+        if (hostPtr == 0L || len <= 0 || len > numInts) {
+            throw new IllegalArgumentException(
+                    "copyFromPinnedAsync invalid: hostPtr=" + hostPtr + ", len=" + len + ", numInts=" + numInts);
+        }
+        nativeCopyHtoDPinnedAsync(devicePtr, hostPtr, len);
+    }
+
     @Override
     public void close() {
         if (devicePtr == 0L) {
@@ -211,6 +224,8 @@ public final class GpuIntBuffer implements AutoCloseable {
     private static native void nativeFree(long ptr);
 
     private static native void nativeCopyHtoD(long devicePtr, int[] src, int offset, int length);
+
+    private static native void nativeCopyHtoDPinnedAsync(long devicePtr, long hostPtr, int length);
 
     private static native void nativeCopyDtoH(long devicePtr, int[] dst, int offset, int length);
 

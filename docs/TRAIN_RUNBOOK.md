@@ -6,10 +6,14 @@
 
 Скрипты лежат в `scripts/linux/` и `scripts/windows/` ([карта](../scripts/README.md)). Поток 37L SFT: [data-flow-37L-sft.puml](data-flow-37L-sft.puml).
 
-**12L-768 (текущий pretrain, ~139M):** `d_model=768`, 12 голов (`d_head=64`), 12 слоёв, seq 1024, тот же BPE 16k. Полный CE, упаковка через `<eos>`, val по документам, dropout 0.1. Чекпоинты **не** пересекаются с 28L / 37L / 20L. Боевой чат пока 28L-wide SFT.
+**12L-768 (текущий путь, ~139M):** `d_model=768`, 12 голов (`d_head=64`), 12 слоёв, seq 1024, тот же BPE 16k. Полный CE, упаковка через `<eos>`, val по документам, dropout 0.1. Чекпоинты **не** пересекаются с 28L / 37L / 20L. Для чата грузите `checkpoints\wide_12L_768_sft_wide\model_best.bin` (шаблон user/assistant включён). `model_final` того же прогона хуже по val.
 
 ```powershell
 .\scripts\windows\jgpt-train-12L-768.cmd --no-build        # ~3.7 с/шаг, 5 эпох; checkpoints\wide_12L_768_16k_1024
+.\scripts\windows\jgpt-train-12L-768-sft.cmd --no-build    # SFT, 2 эпохи, LR 5e-5; checkpoints\wide_12L_768_sft (сид model_best, не final)
+.\scripts\windows\jgpt-train-12L-768-sft-facts.cmd --no-build  # короткие факты поверх chat-SFT; checkpoints\wide_12L_768_sft_facts
+.\scripts\windows\jgpt-train-12L-768-sft-core.cmd --no-build  # повтор редких вопросов, без голых «Да.»; checkpoints\wide_12L_768_sft_core
+.\scripts\windows\jgpt-train-12L-768-sft-wide.cmd --no-build  # ~35k диалогов (абзацы + 2500 grandmaster); checkpoints\wide_12L_768_sft_wide
 ```
 
 **28L-wide (готовый SFT, ~134M):** pretrain на `.txt` → SFT → чат. Геометрия `d_model=512`, 32 головы (`d_head=16`), 28 слоёв, seq 1024, BPE 16k без lowercasing и с `<user>`/`<assistant>`. Полный CE по словарю, документы упакованы через `<eos>`, val по документам, dropout 0.1. Чекпоинты **не** пересекаются с 37L и с 20L.
@@ -208,7 +212,7 @@ python -m http.server 8765   # → http://localhost:8765/docs/dashboard.html
 - **Full-vocab CE на GPU** — логиты и ∂CE на устройстве, один GEMM на голову
 - **Warp-level reduction** — для embedding gradients
 - **cuBLAS GEMM** — FP16 Tensor Cores для всех матричных операций
-- **CUDA Graph** — на уровне декодер-слоёв (в wide-пресетах выключен; при dropout отключается сам)
+- **CUDA Graph** — на уровне декодер-слоёв (12L-768 включён; dropout читает `stepSeed` из device-буфера, маска не запекается)
 
 ## Ключевые параметры (в `env/*.env`)
 
@@ -221,7 +225,8 @@ python -m http.server 8765   # → http://localhost:8765/docs/dashboard.html
 | `JGPT_INTERACTIVE_EVERY` | Генерация сэмпла каждые N шагов. **Держите 0**: каждый сэмпл делит FP16 loss scale на 64, и он уходит в 1 |
 | `JGPT_FP16_DYNAMIC_INITIAL`, `JGPT_FP16_DYNAMIC_MAX`, `JGPT_FP16_DYNAMIC_GROWTH_INTERVAL` | Динамический loss scale |
 | `JGPT_VAL_FRACTION` | Доля hold-out (по документам / диалогам) |
-| `JGPT_DECODER_LAYER_CUDA_GRAPH` | CUDA graph на декодер-слой (1/0); не совместим с dropout |
+| `JGPT_DECODER_LAYER_CUDA_GRAPH` | CUDA graph на декодер-слой (1/0); с dropout: seed в device-буфере, не аргумент кернела |
+| `JGPT_ACTIVATION_CHECKPOINT` | `1` — в backward слой пересчитывается из сохранённого входа (один полный кэш вместо кэша на каждый слой). 12L-768 включён; батч сам не растёт |
 | `JGPT_FINETUNE` | `1` = сброс шага/LR/эпохи/best при загрузке чекпоинта (то же, что `--restart-plan`) |
 
 ---
@@ -252,6 +257,7 @@ Eval и генерация — всегда без dropout. AdamW weight decay �
 JGPT/
 ├── env/
 │   ├── 12L-768-pretrain.env    ← текущий pretrain (d=768, d_head=64, full CE)
+│   ├── 12L-768-sft*.env        ← chat / facts / core / wide SFT, отдельные каталоги
 │   ├── 28L-wide-pretrain.env   ← 28L-wide pretrain
 │   ├── 28L-wide-sft.env        ← SFT после 28L-wide
 │   ├── 20L-wide-*.env, 37L-*.env
@@ -268,9 +274,13 @@ JGPT/
 │   └── README.md
 ├── src/main/java/com/veles/llm/jgpt/gui/ ← JavaFX GUI (собирается jgpt-gui.cmd в target/gui-classes)
 ├── data/books/pretrain_txt/    ← корпус 12L-768 / 28L-wide (ruwiki + классика)
-├── data/sft/raw/ → data/sft/clean/ ← .jsonl для SFT
+├── data/sft/raw/ → clean/ facts/ core/ wide/ ← .jsonl для стадий SFT
 ├── checkpoints/tokenizer_wide_16k.bin
 ├── checkpoints/wide_12L_768_16k_1024/ ← 12L-768 pretrain
+├── checkpoints/wide_12L_768_sft/      ← chat SFT (сид претрейн model_best)
+├── checkpoints/wide_12L_768_sft_facts/ ← короткие факты
+├── checkpoints/wide_12L_768_sft_core/  ← повтор промахов, без голых «Да.»
+├── checkpoints/wide_12L_768_sft_wide/  ← чат: model_best, не model_final
 ├── checkpoints/wide_28L_16k_1024/ ← 28L-wide pretrain
 ├── checkpoints/wide_28L_sft/   ← 28L-wide SFT
 ├── checkpoints/*_prev_backup/  ← архив после --fresh

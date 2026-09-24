@@ -94,11 +94,12 @@ class FfnNormResidualGpuTest {
         // gradW* и gradNorm2 идут через GpuPendingGradients (device); без flush host-градиент пустой.
         GpuPendingGradients.flushAllToHost();
 
-        assertClose(refGradXRes1.gradBuffer(), gradXRes1.gradBuffer(), 2e-2f, "gradXRes1");
-        assertClose(refGradNorm2.gradBuffer(), gradNorm2.gradBuffer(), 2e-2f, "gradNorm2");
-        assertClose(refGradW1.gradBuffer(), gradW1.gradBuffer(), 2e-2f, "gradW1");
-        assertClose(refGradW2.gradBuffer(), gradW2.gradBuffer(), 2e-2f, "gradW2");
-        assertClose(refGradW3.gradBuffer(), gradW3.gradBuffer(), 2e-2f, "gradW3");
+        // FP16 GEMM против FP32-эталона: отдельные элементы расходятся на ~0.02.
+        assertClose(refGradXRes1.gradBuffer(), gradXRes1.gradBuffer(), 5e-2f, "gradXRes1");
+        assertClose(refGradNorm2.gradBuffer(), gradNorm2.gradBuffer(), 5e-2f, "gradNorm2");
+        assertClose(refGradW1.gradBuffer(), gradW1.gradBuffer(), 5e-2f, "gradW1");
+        assertClose(refGradW2.gradBuffer(), gradW2.gradBuffer(), 5e-2f, "gradW2");
+        assertClose(refGradW3.gradBuffer(), gradW3.gradBuffer(), 5e-2f, "gradW3");
     }
 
     private static Tensor randomTensor(int[] shape, Random rng) {

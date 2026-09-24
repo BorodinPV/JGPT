@@ -30,6 +30,8 @@
         <jvm.check.jni></jvm.check.jni>
         <!-- exec:java (см. exec-maven-plugin): переопределение через -Dexec.mainClass=... -->
         <exec.mainClass>com.veles.llm.jgpt.app.AllBooksTrain</exec.mainClass>
+        <!-- GUI. На Liberica Full JavaFX уже в JDK; Temurin в CI его не содержит. 25 = JDK CI. -->
+        <javafx.version>25.0.1</javafx.version>
     </properties>
 
     <!-- ================= ЗАВИСИМОСТИ ================= -->
@@ -46,6 +48,11 @@
             <artifactId>junit-platform-launcher</artifactId>
             <version>${junit.platform.version}</version>
             <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.openjfx</groupId>
+            <artifactId>javafx-controls</artifactId>
+            <version>${javafx.version}</version>
         </dependency>
         <dependency>
             <groupId>org.slf4j</groupId>
@@ -111,6 +118,11 @@ Set JAVA_HOME and IntelliJ: Settings → Build Tools → Maven → Runner → JR
                     <!-- Новый JVM на каждый тест-класс: один CUDA-stream + JNI static — иначе классы «трогают» GPU
                          после многопоточного matmul / графов и ломают последующие VRAM-тесты. -->
                     <reuseForks>false</reuseForks>
+                    <!-- cuDNN грузит engines по имени из PATH. Тренер кладёт build\ в PATH; mvn test — нет,
+                         и SDPA backward (d_head≠16) падает с SUBLIBRARY_LOADING_FAILED. -->
+                    <environmentVariables>
+                        <PATH>${project.basedir}/build;${project.basedir}/third_party/cudnn/nvidia/cudnn/bin;${env.PATH}</PATH>
+                    </environmentVariables>
                 </configuration>
             </plugin>
 

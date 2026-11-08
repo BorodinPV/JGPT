@@ -166,16 +166,18 @@ public final class AllBooksTrain {
                         llm.vocabSize);
             }
         } else {
-            log.info("[DATA] обучение BPE-токенизатора на всём корпусе...");
-            List<String> allTexts =
-                    isSftMode() ? SftCorpus.collectPlainTexts(books) : new ArrayList<>();
-            if (!isSftMode()) {
-                for (Path p : books) {
-                    allTexts.add(readUtf8(p));
+            if (isSftMode()) {
+                tokenizer = BPETokenizer.train(SftCorpus.collectPlainTexts(books), llm.vocabSize);
+            } else {
+                // Sample across the sorted corpus for BPE. Every document is still encoded below.
+                int sampleSize = Math.min(8192, books.size());
+                List<Path> sample = new ArrayList<>(sampleSize);
+                for (int i = 0; i < sampleSize; i++) {
+                    sample.add(books.get((int) ((2L * i + 1) * books.size() / (2L * sampleSize))));
                 }
+                log.info("[DATA] обучение BPE на {} из {} документов", sampleSize, books.size());
+                tokenizer = BPETokenizer.trainFiles(sample, llm.vocabSize);
             }
-            tokenizer = BPETokenizer.train(allTexts, llm.vocabSize);
-            allTexts.clear();
             Files.createDirectories(tokenizerPath.getParent());
             tokenizer.save(tokenizerPath.toString());
             log.info("[DATA] токенизатор сохранён: {} (vocab={})",
@@ -258,7 +260,10 @@ public final class AllBooksTrain {
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                         throw e;
-                    } catch (Exception e) {
+                    } catch (java.util.concurrent.ExecutionException e) {
+                        if (e.getCause() instanceof Error error) {
+                            throw new IllegalStateException("Failed to encode " + path, error);
+                        }
                         log.warn("[DATA] ошибка кодирования {}: {}", path.getFileName(), e.getMessage());
                         skipped++;
                         continue;

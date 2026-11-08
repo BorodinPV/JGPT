@@ -6,15 +6,20 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.regex.MatchResult;
+import java.util.TreeSet;
+import java.util.stream.IntStream;
 import java.util.regex.Pattern;
 
 import org.slf4j.Logger;
@@ -39,23 +44,18 @@ public final class BPETokenizer {
     };
 
     private static final String WORD_END = "</w>";
-    /** Разделитель символов в ключе слова (не может совпасть с обычным символом текста). */
-    private static final String SYM_SEP = "\u001F";
     /**
      * Буквы целым куском, цифры отдельно от букв, пунктуация и пробелы отдельно.
      * {@code 2+2} → {@code 2}, {@code +}, {@code 2}.
      */
     private static final Pattern WORD_PATTERN = Pattern.compile("(?U)\\p{L}+|\\d+|[^\\p{L}\\d\\s]|\\s+");
 
-    /** С этого числа уникальных словоформ считаем пары и применяем merge параллельно по корпусу. */
-    private static final int PARALLEL_CORPUS_MIN = 256;
-
     /** Одна словоформа в обучении: последовательность символов + счётчик вхождений. */
     private static final class WordCount {
         final ArrayList<String> symbols;
-        final int freq;
+        final long freq;
 
-        WordCount(ArrayList<String> symbols, int freq) {
+        WordCount(ArrayList<String> symbols, long freq) {
             this.symbols = symbols;
             this.freq = freq;
         }
@@ -168,131 +168,121 @@ public final class BPETokenizer {
     public static BPETokenizer train(List<String> texts, int vocabSize, boolean lowercase) {
         BPETokenizer tokenizer = new BPETokenizer(vocabSize, lowercase);
 
-        Map<String, Integer> wordFreqs = new HashMap<>();
+        Map<String, Long> wordFreqs = new HashMap<>();
         for (String text : texts) {
-            String normalized = tokenizer.lowercase ? text.toLowerCase(Locale.ROOT) : text;
-            for (String piece : tokenizer.splitSpecialAndText(normalized)) {
-                if (isSpecialToken(piece)) {
-                    continue;
-                }
-                String[] words =
-                        tokenizer.wordPattern.matcher(piece).results()
-                                .map(MatchResult::group)
-                                .toArray(String[]::new);
-
-                for (String word : words) {
-                    if (word.isEmpty() || word.isBlank()) {
-                        continue;
-                    }
-                    String wordKey = charsToWordKey(word);
-                    wordFreqs.merge(wordKey, 1, Integer::sum);
-                }
-            }
+            tokenizer.countWords(text, wordFreqs);
         }
-
-        log.info("Уникальных слов (после нормализации): {}", wordFreqs.size());
-
-        Set<String> vocab = new HashSet<>();
-        for (String word : wordFreqs.keySet()) {
-            for (String t : word.split(SYM_SEP, -1)) {
-                if (!t.isEmpty()) {
-                    vocab.add(t);
-                }
-            }
-        }
-
-        int currentSize = tokenizer.tokenToIdMap.size();
-        for (String token : vocab) {
-            if (currentSize >= vocabSize) {
-                break;
-            }
-            if (!tokenizer.tokenToIdMap.containsKey(token)) {
-                int id = tokenizer.tokenToIdMap.size();
-                tokenizer.tokenToIdMap.put(token, id);
-                tokenizer.idToTokenMap.put(id, token);
-                currentSize++;
-            }
-        }
-
-        tokenizer.addTokenIfRoom(" ", vocabSize);
-        tokenizer.addTokenIfRoom(WORD_END, vocabSize);
-
-        log.info("Начальный размер словаря (символы/части слов): {}", tokenizer.tokenToIdMap.size());
-
-        List<WordCount> corpus = tokenizer.buildCorpus(wordFreqs);
-        Map<String, Integer> pairFreqs = tokenizer.getPairFrequencies(corpus);
-        int numMerges = Math.max(0, vocabSize - tokenizer.tokenToIdMap.size());
-
-        for (int mergeIdx = 0; mergeIdx < numMerges; ) {
-            String bestPair = null;
-            int maxFreq = -1;
-            for (Map.Entry<String, Integer> entry : pairFreqs.entrySet()) {
-                if (entry.getValue() > maxFreq) {
-                    maxFreq = entry.getValue();
-                    bestPair = entry.getKey();
-                }
-            }
-
-            if (bestPair == null || maxFreq <= 1) {
-                break;
-            }
-
-            String[] parts = bestPair.split(SYM_SEP, 2);
-            if (parts.length != 2) {
-                break;
-            }
-            String a = parts[0];
-            String b = parts[1];
-            if (a.isEmpty() || b.isEmpty()) {
-                pairFreqs.remove(bestPair);
-                if (pairFreqs.isEmpty()) {
-                    break;
-                }
-                continue;
-            }
-            String merged = a + b;
-
-            if (tokenizer.tokenToIdMap.size() >= vocabSize) {
-                break;
-            }
-
-            int newId = tokenizer.tokenToIdMap.size();
-            tokenizer.tokenToIdMap.put(merged, newId);
-            tokenizer.idToTokenMap.put(newId, merged);
-            tokenizer.merges.add(new String[] {a, b});
-            tokenizer.mergeRanks.put(a + '\0' + b, tokenizer.merges.size() - 1);
-
-            tokenizer.applyMergeToCorpus(corpus, a, b, merged);
-            pairFreqs = tokenizer.getPairFrequencies(corpus);
-
-            if (mergeIdx % 100 == 0) {
-                log.info(
-                        "  слияние {}/{}: «{}» + «{}» → «{}» (частота пары {})",
-                        mergeIdx,
-                        numMerges,
-                        a,
-                        b,
-                        merged,
-                        maxFreq);
-            }
-            mergeIdx++;
-        }
-
-        log.info("Итоговый размер словаря после BPE: {}", tokenizer.tokenToIdMap.size());
+        tokenizer.trainFromWordCounts(wordFreqs);
         return tokenizer;
     }
 
-    private static String charsToWordKey(String word) {
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < word.length(); i++) {
-            if (i > 0) {
-                sb.append(SYM_SEP);
+    /** Read a bounded batch of documents at a time and count words in parallel. */
+    public static BPETokenizer trainFiles(List<Path> files, int vocabSize) throws IOException {
+        BPETokenizer tokenizer = new BPETokenizer(vocabSize, lowercaseFromEnv());
+        Map<String, Long> wordFreqs = new HashMap<>();
+        int filesPerTask = 64;
+        int tasksPerBatch = Math.max(1, Runtime.getRuntime().availableProcessors());
+        int filesPerBatch = filesPerTask * tasksPerBatch;
+        int nextReport = 100_000;
+        try {
+            for (int start = 0; start < files.size(); start += filesPerBatch) {
+                int end = Math.min(files.size(), start + filesPerBatch);
+                int batchStart = start;
+                var counts = IntStream.range(0, (end - start + filesPerTask - 1) / filesPerTask)
+                        .parallel()
+                        .mapToObj(task -> {
+                            int first = batchStart + task * filesPerTask;
+                            Map<String, Long> local = new HashMap<>();
+                            for (int i = first; i < Math.min(end, first + filesPerTask); i++) {
+                                Path file = files.get(i);
+                                try {
+                                    tokenizer.countWords(new String(Files.readAllBytes(file), StandardCharsets.UTF_8), local);
+                                } catch (IOException e) {
+                                    throw new UncheckedIOException(e);
+                                }
+                            }
+                            return local;
+                        }).toList();
+                for (Map<String, Long> local : counts) {
+                    local.forEach((word, count) -> wordFreqs.merge(word, count, Long::sum));
+                }
+                if (end >= nextReport || end == files.size()) {
+                    log.info("[BPE] документы: {} / {}, уникальных слов: {}", end, files.size(), wordFreqs.size());
+                    nextReport = end + 100_000;
+                }
             }
-            sb.append(word.charAt(i));
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
         }
-        sb.append(SYM_SEP);
-        sb.append(WORD_END);
-        return sb.toString();
+        tokenizer.trainFromWordCounts(wordFreqs);
+        return tokenizer;
+    }
+
+    private void countWords(String text, Map<String, Long> counts) {
+        String normalized = lowercase ? text.toLowerCase(Locale.ROOT) : text;
+        for (String piece : splitSpecialAndText(normalized)) {
+            if (isSpecialToken(piece)) {
+                continue;
+            }
+            var matcher = wordPattern.matcher(piece);
+            while (matcher.find()) {
+                String word = matcher.group();
+                if (!word.isBlank()) {
+                    counts.merge(word, 1L, Long::sum);
+                }
+            }
+        }
+    }
+
+    private void trainFromWordCounts(Map<String, Long> wordFreqs) {
+        log.info("Уникальных слов (после нормализации): {}", wordFreqs.size());
+
+        long[] symbolCounts = new long[Character.MAX_VALUE + 1];
+        wordFreqs.forEach((word, count) -> {
+            for (int i = 0; i < word.length(); i++) {
+                symbolCounts[word.charAt(i)] += count;
+            }
+        });
+        List<Integer> alphabet = IntStream.range(0, symbolCounts.length)
+                .filter(symbol -> symbolCounts[symbol] > 0).boxed().toList();
+        int available = targetVocabSize - tokenToIdMap.size();
+        if (alphabet.size() > 2048 || alphabet.size() > available - 2) {
+            // Leave room for merges even in multilingual corpora with many rare characters.
+            int limit = Math.min(2048, Math.max(0, (available - 2) / 2));
+            alphabet = alphabet.stream()
+                    .sorted(Comparator.<Integer>comparingLong(symbol -> symbolCounts[symbol]).reversed()
+                            .thenComparingInt(Integer::intValue))
+                    .limit(limit).toList();
+        }
+        for (int symbol : alphabet) {
+            addTokenIfRoom(String.valueOf((char) symbol), targetVocabSize);
+        }
+        addTokenIfRoom(" ", targetVocabSize);
+        addTokenIfRoom(WORD_END, targetVocabSize);
+        log.info("Начальный размер словаря (символы/части слов): {}", tokenToIdMap.size());
+
+        int numMerges = Math.max(0, targetVocabSize - tokenToIdMap.size());
+        if (numMerges > 0) {
+            PairIndex index = new PairIndex(wordFreqs, tokenToIdMap.keySet());
+            for (int mergeIdx = 0; tokenToIdMap.size() < targetVocabSize && !index.ranked.isEmpty(); mergeIdx++) {
+                PairCount best = index.ranked.first();
+                String a = best.pair.left();
+                String b = best.pair.right();
+                String merged = a + b;
+                long frequency = best.frequency;
+
+                addTokenIfRoom(merged, targetVocabSize);
+                merges.add(new String[] {a, b});
+                mergeRanks.put(a + '\0' + b, merges.size() - 1);
+                index.merge(best, merged);
+
+                if (mergeIdx % 100 == 0) {
+                    log.info("  слияние {}/{}: «{}» + «{}» → «{}» (частота пары {})",
+                            mergeIdx, numMerges, a, b, merged, frequency);
+                }
+            }
+        }
+        log.info("Итоговый размер словаря после BPE: {}", tokenToIdMap.size());
     }
 
     /**
@@ -578,63 +568,78 @@ public final class BPETokenizer {
         return idToTokenMap.getOrDefault(id, UNK_TOKEN);
     }
 
-    private List<WordCount> buildCorpus(Map<String, Integer> wordFreqs) {
-        List<WordCount> corpus = new ArrayList<>(wordFreqs.size());
-        for (Map.Entry<String, Integer> e : wordFreqs.entrySet()) {
-            corpus.add(wordKeyToWordCount(e.getKey(), e.getValue()));
+    private record Pair(String left, String right) {}
+
+    private static final class PairCount {
+        final Pair pair;
+        final Set<WordCount> words = new HashSet<>();
+        long frequency;
+
+        PairCount(Pair pair) {
+            this.pair = pair;
         }
-        return corpus;
     }
 
-    private static WordCount wordKeyToWordCount(String wordKey, int freq) {
-        String[] parts = wordKey.split(SYM_SEP, -1);
-        ArrayList<String> sym = new ArrayList<>(parts.length);
-        for (String p : parts) {
-            if (!p.isEmpty()) {
-                sym.add(p);
+    /** Weighted occurrence counts and the words to revisit when a pair is merged. */
+    private static final class PairIndex {
+        private final Map<Pair, PairCount> counts = new HashMap<>();
+        private final TreeSet<PairCount> ranked = new TreeSet<>(
+                Comparator.<PairCount>comparingLong(count -> count.frequency).reversed()
+                        .thenComparing(count -> count.pair.left())
+                        .thenComparing(count -> count.pair.right()));
+
+        PairIndex(Map<String, Long> wordFreqs, Set<String> alphabet) {
+            var words = wordFreqs.entrySet().iterator();
+            Map<Character, String> symbols = new HashMap<>();
+            while (words.hasNext()) {
+                var entry = words.next();
+                String text = entry.getKey();
+                ArrayList<String> parts = new ArrayList<>(text.length() + 1);
+                for (int i = 0; i < text.length(); i++) {
+                    parts.add(symbols.computeIfAbsent(text.charAt(i), String::valueOf));
+                }
+                parts.add(WORD_END);
+                if (alphabet.containsAll(parts)) {
+                    update(new WordCount(parts, entry.getValue()), true, null);
+                }
+                words.remove();
+            }
+            counts.values().stream().filter(count -> count.frequency > 1).forEach(ranked::add);
+        }
+
+        void merge(PairCount best, String merged) {
+            List<WordCount> affected = new ArrayList<>(best.words);
+            Set<PairCount> changed = new HashSet<>();
+            for (WordCount word : affected) {
+                update(word, false, changed);
+                applyMergeToSymbols(word.symbols, best.pair.left(), best.pair.right(), merged);
+                update(word, true, changed);
+            }
+            for (PairCount count : changed) {
+                if (count.frequency == 0) {
+                    counts.remove(count.pair);
+                } else if (count.frequency > 1) {
+                    ranked.add(count);
+                }
             }
         }
-        return new WordCount(sym, freq);
-    }
 
-    /**
-     * Частоты смежных пар по текущей сегментации корпуса. Параллельно при большом числе уникальных слов.
-     */
-    private Map<String, Integer> getPairFrequencies(List<WordCount> corpus) {
-        if (corpus.size() >= PARALLEL_CORPUS_MIN) {
-            ConcurrentHashMap<String, Integer> pairs = new ConcurrentHashMap<>();
-            corpus.parallelStream()
-                    .forEach(
-                            wc -> {
-                                ArrayList<String> syms = wc.symbols;
-                                int n = syms.size();
-                                int f = wc.freq;
-                                for (int i = 0; i < n - 1; i++) {
-                                    String pair = syms.get(i) + SYM_SEP + syms.get(i + 1);
-                                    pairs.merge(pair, f, Integer::sum);
-                                }
-                            });
-            return pairs;
-        }
-        Map<String, Integer> pairs = new HashMap<>();
-        for (WordCount wc : corpus) {
-            ArrayList<String> syms = wc.symbols;
-            int n = syms.size();
-            for (int i = 0; i < n - 1; i++) {
-                String pair = syms.get(i) + SYM_SEP + syms.get(i + 1);
-                pairs.merge(pair, wc.freq, Integer::sum);
-            }
-        }
-        return pairs;
-    }
-
-    /** Применить merge (a,b)→merged ко всем словоформам: один проход слева направу без перекрытий. */
-    private void applyMergeToCorpus(List<WordCount> corpus, String a, String b, String merged) {
-        if (corpus.size() >= PARALLEL_CORPUS_MIN) {
-            corpus.parallelStream().forEach(wc -> applyMergeToSymbols(wc.symbols, a, b, merged));
-        } else {
-            for (WordCount wc : corpus) {
-                applyMergeToSymbols(wc.symbols, a, b, merged);
+        private void update(WordCount word, boolean add, Set<PairCount> changed) {
+            List<String> symbols = word.symbols;
+            for (int i = 1; i < symbols.size(); i++) {
+                Pair pair = new Pair(symbols.get(i - 1), symbols.get(i));
+                PairCount count = add ? counts.computeIfAbsent(pair, PairCount::new) : counts.get(pair);
+                // Remove from the ranking before changing its ordering key, once per merge.
+                if (changed != null && changed.add(count) && count.frequency > 1) {
+                    ranked.remove(count);
+                }
+                if (add) {
+                    count.words.add(word);
+                    count.frequency += word.freq;
+                } else {
+                    count.words.remove(word);
+                    count.frequency -= word.freq;
+                }
             }
         }
     }

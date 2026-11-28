@@ -1137,63 +1137,28 @@ public final class GPTModel {
         if (!gpuResident || gpuResidentHead == null) {
             throw new IllegalStateException("backwardFromDeviceLogits requires gpuResident=true");
         }
-        float eps = TensorOpsGPU.rmsNormEps();
-
-        GpuFloatBuffer lmHeadBuf = gpuResidentHead.lmHeadGpu().dataBuffer();
-        GpuFloatBuffer gammaBuf = gpuResidentHead.layerNormGammaGpu().dataBuffer();
-
-        GpuFloatBuffer dHidden = GpuFloatBuffer.allocate((long) rows * dModel);
-        TensorOpsGPU.matmulGpuDeviceEx(dLogitsGrad, lmHeadBuf, dHidden, rows, vocabSize, dModel, false, true);
-
         GpuTensor lmHeadGpu = gpuResidentHead.lmHeadGpu();
         if (!lmHeadGpu.hasGradBuffer() || zeroGpuGrads) {
             lmHeadGpu.zeroGrad();
         }
-        GpuFloatBuffer dWLmHead = GpuFloatBuffer.allocate((long) dModel * vocabSize);
-        TensorOpsGPU.matmulGpuDeviceEx(dNormedHidden, dLogitsGrad, dWLmHead, dModel, rows, vocabSize, true, false);
-        TensorOpsGPU.accumulateAddGpuDevice(lmHeadGpu.gradBuffer(), dWLmHead, lmHead.size());
-        dWLmHead.close();
-
         GpuTensor gammaGpu = gpuResidentHead.layerNormGammaGpu();
         if (!gammaGpu.hasGradBuffer() || zeroGpuGrads) {
             gammaGpu.zeroGrad();
         }
-        GpuFloatBuffer dGradBeforeNorm = GpuFloatBuffer.allocate((long) rows * dModel);
-        GpuFloatBuffer dGGamma = GpuFloatBuffer.allocate(dModel);
-        if (DebugGpuTrain.isEnabled()) {
-            TensorOpsGPU.synchronizeStream();
-            float[] preGx = new float[4];
-            dGradBeforeNorm.copyTo(preGx, 0, Math.min(4, rows * dModel));
-            GptModelDebugLog.rmsBuf(
-                    "H_uninit",
-                    "GPTModel.backwardFromDeviceLogits",
-                    "dGradBeforeNorm_before_clear",
-                    preGx[0],
-                    preGx.length > 1 ? preGx[1] : 0f,
-                    preGx.length > 2 ? preGx[2] : 0f,
-                    preGx.length > 3 ? preGx[3] : 0f,
-                    (long) rows * dModel);
-            float[] preGg = new float[1];
-            dGGamma.copyTo(preGg, 0, 1);
-            GptModelDebugLog.rmsBuf(
-                    "H_uninit",
-                    "GPTModel.backwardFromDeviceLogits",
-                    "dGGamma_before_clear",
-                    preGg[0],
-                    0f,
-                    0f,
-                    0f,
-                    dModel);
-        }
-        // rms_norm_bwd accumulates into gX / gGamma; cudaMalloc/async content is undefined.
-        dGradBeforeNorm.clear();
-        dGGamma.clear();
-        TensorOpsGPU.rmsNormBackwardGpuDevice(dHidden, dXBeforeNorm, gammaBuf, eps, dGradBeforeNorm, dGGamma, rows, dModel);
-        TensorOpsGPU.accumulateAddGpuDevice(gammaGpu.gradBuffer(), dGGamma, layerNormFinal.size());
-        dGGamma.close();
-
-        dHidden.close();
-        return dGradBeforeNorm;
+        // Workspace-backed (шаг 2): без cudaMalloc на микробатч, grow-only при смене размера батча.
+        // Возвращаемый буфер принадлежит workspace — вызывающий НЕ закрывает его (как sampled-путь).
+        return TransformerBackward.backwardFullVocabLmHeadDevice(
+                dLogitsGrad,
+                dNormedHidden,
+                dXBeforeNorm,
+                lmHeadGpu.dataBuffer(),
+                lmHeadGpu.gradBuffer(),
+                gammaGpu.dataBuffer(),
+                gammaGpu.gradBuffer(),
+                layerNormFinal.size(),
+                rows,
+                dModel,
+                vocabSize);
     }
 
     private static boolean resolveUseFp16ActivationCache() {
@@ -1823,15 +1788,15 @@ public final class GPTModel {
                 dXBeforeNorm = tmpXBeforeNorm;
             }
 
-            try (GpuFloatBuffer dGradBeforeNorm =
-                    backwardFromDeviceLogits(dLogitsGrad, dNormedHidden, dXBeforeNorm, rows, zeroParamGrads)) {
-                if (!deviceDecoderBackward || gpuDecoderLayer == null || blockCachesDevice == null) {
-                    throw new IllegalStateException(
-                            "device logits backward requires deviceDecoderBackward, gpuDecoderLayer and "
-                                    + "BlockActivationCacheDevice from forward(training=true); check TrainingConfig / LLMConfig.");
-                }
-                GptDecoderBackward.backwardDecoderLayersDevice(this, dGradBeforeNorm, batch, seqLen, zeroParamGrads);
+            // Буфер принадлежит workspace (шаг 2) — НЕ закрываем здесь, как в sampled-ветке.
+            GpuFloatBuffer dGradBeforeNorm =
+                    backwardFromDeviceLogits(dLogitsGrad, dNormedHidden, dXBeforeNorm, rows, zeroParamGrads);
+            if (!deviceDecoderBackward || gpuDecoderLayer == null || blockCachesDevice == null) {
+                throw new IllegalStateException(
+                        "device logits backward requires deviceDecoderBackward, gpuDecoderLayer and "
+                                + "BlockActivationCacheDevice from forward(training=true); check TrainingConfig / LLMConfig.");
             }
+            GptDecoderBackward.backwardDecoderLayersDevice(this, dGradBeforeNorm, batch, seqLen, zeroParamGrads);
         } finally {
             closeGpuBuffer(tmpLogitsGrad);
             closeGpuBuffer(tmpNormedHidden);

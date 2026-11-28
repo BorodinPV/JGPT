@@ -32,6 +32,7 @@ public final class GpuWorkspaceCleanup {
         GpuBlockWorkspace.releaseThreadLocal();
         GpuForwardBlockWorkspace.releaseThreadLocal();
         GpuSampledLmHeadBackwardWorkspace.releaseThreadLocal();
+        GpuFullVocabLmHeadBackwardWorkspace.releaseThreadLocal();
         GpuTransformerOuterBackwardWorkspace.releaseThreadLocal();
         TensorOpsGPU.releaseHostPathScratchThreadLocal();
     }

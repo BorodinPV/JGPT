@@ -6,6 +6,7 @@ import com.veles.llm.jgpt.data.DataLoader;
 import com.veles.llm.jgpt.data.SftCorpus;
 import com.veles.llm.jgpt.model.GPTModel;
 import com.veles.llm.jgpt.training.CheckpointPruner;
+import com.veles.llm.jgpt.training.GenerationCheckpointStore;
 import com.veles.llm.jgpt.training.LLMConfig;
 import com.veles.llm.jgpt.training.LLMTrainer;
 import com.veles.llm.jgpt.training.TrainingConfig;
@@ -358,30 +359,46 @@ public final class AllBooksTrain {
         GPTModel model = new GPTModel(vocabSize, llm.maxSeqLen, llm.dModel,
                 llm.numHeads, llm.numLayers, llm.dIntermediate, gpuResident);
 
-        // Resume: самый свежий по globalStep среди checkpoint_final/step_N/epoch_N/best (после жёсткого
-        // убийства процесса checkpoint_final может отсутствовать или быть старее step_N). Веса берём из
-        // парного model_<name>.bin, чтобы Adam и веса были с одного и того же шага.
-        Optional<Path> resumeCkpt = findResumeCheckpoint(checkpointsDir);
+        // Resume: сначала согласованное поколение gen/ (веса+Adam+scale+позиция из одного снимка, проверка
+        // SHA-256, при повреждении — предыдущее целостное). Если поколений нет — legacy-плоский путь: самый
+        // свежий checkpoint_final/step_N/epoch_N/best по globalStep, веса из парного model_<name>.bin.
+        Optional<GenerationCheckpointStore.Generation> generation =
+                GenerationCheckpointStore.findResume(checkpointsDir);
+        Optional<Path> resumeCkpt;
         Path weightsToLoad = null;
-        if (resumeCkpt.isPresent()) {
-            Path paired = pairedModelWeights(resumeCkpt.get());
-            Path modelFinal = checkpointsDir.resolve("model_final.bin");
-            if (Files.isRegularFile(paired)) {
-                weightsToLoad = paired;
-            } else if (Files.isRegularFile(modelFinal)) {
-                log.warn(
-                        "[CKPT] нет парных весов {} для {} — беру model_final.bin (веса и Adam могут быть с разных шагов)",
-                        paired.getFileName(),
-                        resumeCkpt.get().getFileName());
-                weightsToLoad = modelFinal;
-            } else {
-                log.error("[CKPT] найден {}, но ни парных весов, ни model_final.bin нет — веса случайные!",
-                        resumeCkpt.get().getFileName());
-            }
+        if (generation.isPresent()) {
+            GenerationCheckpointStore.Generation g = generation.get();
+            resumeCkpt = Optional.of(g.checkpointFile());
+            weightsToLoad = g.modelFile();
+            log.info("[CKPT] resume из поколения {} (globalStep={})", g.dir().getFileName(), g.globalStep());
+        } else if (GenerationCheckpointStore.hasPublishedGenerations(checkpointsDir)) {
+            // Поколения опубликованы, но ни одно не целостно. Плоская пара обновляется двумя раздельными
+            // ссылками и может быть рассогласована — не откатываемся к ней молча.
+            throw new IOException(
+                    "[CKPT] опубликованные поколения есть, но ни одно не прошло проверку целостности — "
+                            + "отказ от небезопасного fallback на плоские файлы");
         } else {
-            Path modelFinal = checkpointsDir.resolve("model_final.bin");
-            if (Files.isRegularFile(modelFinal)) {
-                weightsToLoad = modelFinal;
+            resumeCkpt = findResumeCheckpoint(checkpointsDir);
+            if (resumeCkpt.isPresent()) {
+                Path paired = pairedModelWeights(resumeCkpt.get());
+                Path modelFinal = checkpointsDir.resolve("model_final.bin");
+                if (Files.isRegularFile(paired)) {
+                    weightsToLoad = paired;
+                } else if (Files.isRegularFile(modelFinal)) {
+                    log.warn(
+                            "[CKPT] нет парных весов {} для {} — беру model_final.bin (веса и Adam могут быть с разных шагов)",
+                            paired.getFileName(),
+                            resumeCkpt.get().getFileName());
+                    weightsToLoad = modelFinal;
+                } else {
+                    log.error("[CKPT] найден {}, но ни парных весов, ни model_final.bin нет — веса случайные!",
+                            resumeCkpt.get().getFileName());
+                }
+            } else {
+                Path modelFinal = checkpointsDir.resolve("model_final.bin");
+                if (Files.isRegularFile(modelFinal)) {
+                    weightsToLoad = modelFinal;
+                }
             }
         }
         if (weightsToLoad != null) {
@@ -459,6 +476,7 @@ public final class AllBooksTrain {
                 if (ke > 0) {
                     CheckpointPruner.pruneEpochTriples(checkpointsDir, ke);
                 }
+                GenerationCheckpointStore.pruneGenerations(checkpointsDir, ks, ke);
             } catch (IOException e) {
                 log.warn("[CKPT] не удалось подчистить старые снимки перед обучением: {}", e.getMessage());
             }

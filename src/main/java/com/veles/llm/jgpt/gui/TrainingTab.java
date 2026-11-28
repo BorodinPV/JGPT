@@ -405,11 +405,16 @@ final class TrainingTab extends BorderPane {
         speedSub.setText(live ? "шаг ≈ " + stepSeconds(s) : "процесс не пишет stats.json");
         progress.setProgress(s.progress());
         etaLabel.setText("осталось ≈ " + (live ? TrainingStats.fmtDuration(s.etaMs()) : "—"));
-        String health = "overflow " + s.skippedSteps() + "  ·  non-finite " + s.nonFinite()
-                + "  ·  OOM " + s.oomErrors() + "  ·  fp16-stuck " + s.fp16Stuck();
+        // -1 = счётчик неизвестен (например, восстановленная статистика без источника в логе), не подтверждённый 0.
+        String health = "overflow " + (s.skippedSteps() < 0 ? "н/д" : s.skippedSteps())
+                + "  ·  non-finite " + (s.nonFinite() < 0 ? "н/д" : s.nonFinite())
+                + "  ·  OOM " + (s.oomErrors() < 0 ? "н/д" : s.oomErrors())
+                + "  ·  fp16-stuck " + (s.fp16Stuck() < 0 ? "н/д" : s.fp16Stuck());
         healthLabel.setText(health);
         healthLabel.getStyleClass().removeAll("red", "muted");
-        healthLabel.getStyleClass().add(s.skippedSteps() + s.nonFinite() + s.oomErrors() + s.fp16Stuck() > 0 ? "red" : "muted");
+        int healthSum = Math.max(0, s.skippedSteps()) + Math.max(0, s.nonFinite())
+                + Math.max(0, s.oomErrors()) + Math.max(0, s.fp16Stuck());
+        healthLabel.getStyleClass().add(healthSum > 0 ? "red" : "muted");
         updatedLabel.setText("обновлено " + s.updated() + " UTC" + (live ? "" : "  (устарело)"));
 
         if (s.currentStep() != lastStep || s.updatedMs() != lastUpdatedMs) {

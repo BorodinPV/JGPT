@@ -1303,6 +1303,61 @@ public final class TransformerBackward {
     }
 
     /**
+     * Full-vocab LM head backward on device using a thread-local workspace (шаг 2): без {@code cudaMalloc} на
+     * микробатч, grow-only при смене размера батча. Численно эквивалентен прежнему per-call allocate-пути.
+     *
+     * <p><b>Ownership:</b> возвращает workspace-буфер {@code dGradBeforeNorm} — вызывающий <b>НЕ</b> должен его
+     * закрывать (действителен до следующего вызова на этом потоке или
+     * {@link GpuWorkspaceCleanup#releaseAllGpuWorkspacesThreadLocal()}).
+     *
+     * @param lmHeadWeights device-веса LM head [dModel × vocabSize]
+     * @param lmHeadGrad    device-градиент LM head (накопление, уже обнулён вызывающим при zeroGpuGrads)
+     * @param normGamma     device-gamma финального RMSNorm
+     * @param normGammaGrad device-градиент gamma (накопление)
+     */
+    public static GpuFloatBuffer backwardFullVocabLmHeadDevice(
+            GpuFloatBuffer dLogitsGrad,
+            GpuFloatBuffer dNormedHidden,
+            GpuFloatBuffer dXBeforeNorm,
+            GpuFloatBuffer lmHeadWeights,
+            GpuFloatBuffer lmHeadGrad,
+            GpuFloatBuffer normGamma,
+            GpuFloatBuffer normGammaGrad,
+            int normGammaSize,
+            int rows,
+            int dModel,
+            int vocabSize) {
+        Objects.requireNonNull(dLogitsGrad, "dLogitsGrad");
+        Objects.requireNonNull(dNormedHidden, "dNormedHidden");
+        Objects.requireNonNull(dXBeforeNorm, "dXBeforeNorm");
+        Objects.requireNonNull(lmHeadWeights, "lmHeadWeights");
+        Objects.requireNonNull(lmHeadGrad, "lmHeadGrad");
+        Objects.requireNonNull(normGamma, "normGamma");
+        Objects.requireNonNull(normGammaGrad, "normGammaGrad");
+
+        GpuFullVocabLmHeadBackwardWorkspace ws = GpuFullVocabLmHeadBackwardWorkspace.local();
+        ws.ensure(rows, dModel, vocabSize);
+        GpuFloatBuffer dHidden = ws.getDHidden();
+        GpuFloatBuffer dWLmHead = ws.getDWLmHead();
+        GpuFloatBuffer dGradBeforeNorm = ws.getDGradBeforeNorm();
+        GpuFloatBuffer dGGamma = ws.getDGGamma();
+        float eps = TensorOpsGPU.rmsNormEps();
+
+        // dHidden = dLogits × Wᵀ; dW = normedHiddenᵀ × dLogits (полный словарь).
+        TensorOpsGPU.matmulGpuDeviceEx(dLogitsGrad, lmHeadWeights, dHidden, rows, vocabSize, dModel, false, true);
+        TensorOpsGPU.matmulGpuDeviceEx(dNormedHidden, dLogitsGrad, dWLmHead, dModel, rows, vocabSize, true, false);
+        TensorOpsGPU.accumulateAddGpuDevice(lmHeadGrad, dWLmHead, dModel * vocabSize);
+
+        // rms_norm_bwd накапливает в gX/gGamma — обнулить перед вызовом (workspace переиспользуется).
+        dGradBeforeNorm.clear();
+        dGGamma.clear();
+        TensorOpsGPU.rmsNormBackwardGpuDevice(dHidden, dXBeforeNorm, normGamma, eps, dGradBeforeNorm, dGGamma, rows, dModel);
+        TensorOpsGPU.accumulateAddGpuDevice(normGammaGrad, dGGamma, normGammaSize);
+
+        return dGradBeforeNorm;
+    }
+
+    /**
      * Decoder block backward entirely on device: grad flow stays in {@link GpuFloatBuffer}.
      */
     public static void transformerBlockBackwardGpuDevice(

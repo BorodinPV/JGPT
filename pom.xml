@@ -118,6 +118,15 @@ Set JAVA_HOME and IntelliJ: Settings → Build Tools → Maven → Runner → JR
                     <!-- Новый JVM на каждый тест-класс: один CUDA-stream + JNI static — иначе классы «трогают» GPU
                          после многопоточного matmul / графов и ломают последующие VRAM-тесты. -->
                     <reuseForks>false</reuseForks>
+                    <!-- Изоляция тестов: CWD форка под target/, чтобы относительные записи (state/,
+                         checkpoints_test_*) не затирали реальные файлы проекта. -->
+                    <workingDirectory>${project.build.directory}/test-workdir</workingDirectory>
+                    <!-- JNI-пути абсолютные и не зависят от CWD; systemPropertyVariables корректно передаёт
+                         пути с пробелами (в argLine они разбивались бы shell'ом). -->
+                    <systemPropertyVariables>
+                        <jgpt.cuda.lib>${project.basedir}/build/libjgpt_cuda.so</jgpt.cuda.lib>
+                        <jgpt.cuda.extra.lib>${project.basedir}/build/libjgpt_cuda_extra.so</jgpt.cuda.extra.lib>
+                    </systemPropertyVariables>
                     <!-- cuDNN грузит engines по имени из PATH. Тренер кладёт build\ в PATH; mvn test — нет,
                          и SDPA backward (d_head≠16) падает с SUBLIBRARY_LOADING_FAILED. -->
                     <environmentVariables>

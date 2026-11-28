@@ -512,13 +512,20 @@ public final class BPETokenizer {
     }
 
     public void save(String path) throws IOException {
-        try (ObjectOutputStream out = new ObjectOutputStream(new FileOutputStream(path))) {
-            out.writeObject(tokenToIdMap);
-            out.writeObject(idToTokenMap);
-            out.writeObject(merges);
-            out.writeInt(targetVocabSize);
-            out.writeBoolean(lowercase);
+        try (java.io.OutputStream fos = new FileOutputStream(path)) {
+            save(fos);
         }
+    }
+
+    /** Запись в поток без его закрытия (для generation-store: поток принадлежит вызывающему). */
+    public void save(java.io.OutputStream out) throws IOException {
+        ObjectOutputStream oos = new ObjectOutputStream(out);
+        oos.writeObject(tokenToIdMap);
+        oos.writeObject(idToTokenMap);
+        oos.writeObject(merges);
+        oos.writeInt(targetVocabSize);
+        oos.writeBoolean(lowercase);
+        oos.flush();
     }
 
     public static BPETokenizer load(String path) throws IOException, ClassNotFoundException {

@@ -1,5 +1,6 @@
 package com.veles.llm.jgpt.training;
 
+import com.veles.llm.jgpt.TensorOpsGPU;
 import com.veles.llm.jgpt.core.Tensor;
 import com.veles.llm.jgpt.model.GPTModel;
 
@@ -18,8 +19,9 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 /** Сохранение/загрузка чекпоинтов и весов на диск. */
 final class LlmTrainerCheckpointIo {
 
@@ -30,6 +32,9 @@ final class LlmTrainerCheckpointIo {
     static final String CHECKPOINT_FORMAT_V4 = "veles.ckpt.v4";
     /** v4 + состояние динамического loss scale (scale, шагов без overflow). */
     static final String CHECKPOINT_FORMAT_V5 = "veles.ckpt.v5";
+
+    /** Чанк потоковой записи (фаза B): 1M float = 4 МиБ переиспользуемого буфера вместо снимка whole-param. */
+    static final int CHECKPOINT_STREAM_CHUNK_FLOATS = 1 << 20;
 
     private LlmTrainerCheckpointIo() {}
 
@@ -100,10 +105,31 @@ final class LlmTrainerCheckpointIo {
         out.write(bb.array());
     }
 
+    /**
+     * Чанковая big-endian запись без аллокации ByteBuffer на весь параметр (фаза B): переиспользуемые
+     * {@code bytes}/{@code bb} размера {@code chunkFloats*4}. Байт-в-байт как {@link #writeFloatArrayBigEndian}.
+     */
+    static void writeFloatArrayBigEndianChunked(
+            DataOutputStream out, float[] buf, int chunkFloats, byte[] bytes, ByteBuffer bb) throws IOException {
+        int off = 0;
+        while (off < buf.length) {
+            int n = Math.min(chunkFloats, buf.length - off);
+            bb.clear();
+            bb.asFloatBuffer().put(buf, off, n);
+            out.write(bytes, 0, n * 4);
+            off += n;
+        }
+    }
+
+    /**
+     * Согласованное сохранение поколения (фаза A): одна точка снимка на потоке обучения, файлы поколения пишутся
+     * из одного состояния, манифест публикуется последним, каталог появляется атомарно. Плоские имена обновляются
+     * как hardlink-shim для старых инструментов. Async-запись отложена до фазы B (требует снимка в переиспользуемый
+     * буфер под приостановкой обновлений); при {@code JGPT_CHECKPOINT_ASYNC=1} сейчас выполняется синхронно.
+     */
     static void saveCheckpoint(LLMTrainer t, String name) throws IOException {
         Path dir = Path.of(t.config.checkpointDir);
         Files.createDirectories(dir);
-        String path = t.config.checkpointDir + "/checkpoint_" + name + ".bin";
 
         try {
             Path stateDir = Path.of("state");
@@ -113,76 +139,88 @@ final class LlmTrainerCheckpointIo {
             // best-effort last_step.txt
         }
 
+        if (t.checkpointAsyncIo) {
+            log.warn(
+                    "{} JGPT_CHECKPOINT_ASYNC=1: асинхронная запись отложена до фазы B — синхронное согласованное сохранение поколения",
+                    com.veles.llm.jgpt.util.LogFmt.badge("CKPT"));
+        }
+
+        // Одна точка снимка: GPU-конвейер завершён, веса скачаны один раз; поток обучения не обновляет веса до
+        // конца записи. Моменты Adam скачиваются внутри writeMomentBuffers (один D2H).
         if (t.config.fullGpuTrainStep && t.model.isGpuResident()) {
+            TensorOpsGPU.synchronizeStream();
             t.model.syncWeightsFromGpu(t.model.gpuTensorByTrainableParameter());
         }
 
         if (!name.startsWith("epoch_")) {
             t.pendingCheckpointDataLoaderIndex = t.dataLoader.getCurrentIndex();
         }
+        int ep = Math.clamp(t.pendingCheckpointEpochIndex, 0, t.config.epochs);
+        int nSeq = t.dataLoader.numSequences();
+        int seqIdx = Math.clamp(t.pendingCheckpointDataLoaderIndex, 0, nSeq);
+        int step = t.globalStep;
+        float bestLoss = t.bestLoss;
+        float scale = t.dynamicLossScaler != null ? t.dynamicLossScaler.getScale() : 0f;
+        int good = t.dynamicLossScaler != null ? t.dynamicLossScaler.getConsecutiveNonOverflowSteps() : 0;
+        List<Tensor> params = t.model.getParameters();
+        var tokenizer = t.dataLoader.getTokenizer();
 
-        writeFileAtomically(
-                Path.of(path),
+        // Переиспользуемый чанк-буфер для весов (моменты стримит AdamOptimizer своим буфером).
+        final int chunkFloats = CHECKPOINT_STREAM_CHUNK_FLOATS;
+        byte[] weightBytes = new byte[chunkFloats * 4];
+        ByteBuffer weightBb = ByteBuffer.wrap(weightBytes).order(ByteOrder.BIG_ENDIAN);
+
+        Map<String, IoWriter> files = new LinkedHashMap<>();
+        files.put(
+                GenerationCheckpointStore.CHECKPOINT_FILE,
                 out -> {
                     out.writeUTF(CHECKPOINT_FORMAT_V5);
-                    out.writeInt(t.globalStep);
-                    out.writeFloat(t.bestLoss);
-                    int ep = Math.clamp(t.pendingCheckpointEpochIndex, 0, t.config.epochs);
+                    out.writeInt(step);
+                    out.writeFloat(bestLoss);
                     out.writeInt(ep);
-                    int nSeq = t.dataLoader.numSequences();
-                    int seqIdx = Math.clamp(t.pendingCheckpointDataLoaderIndex, 0, nSeq);
                     out.writeInt(seqIdx);
-                    if (t.dynamicLossScaler != null) {
-                        out.writeFloat(t.dynamicLossScaler.getScale());
-                        out.writeInt(t.dynamicLossScaler.getConsecutiveNonOverflowSteps());
-                    } else {
-                        out.writeFloat(0f);
-                        out.writeInt(0);
-                    }
-                    t.optimizer.setStep(t.globalStep);
-                    t.optimizer.writeMomentBuffers(out, t.parameters);
+                    out.writeFloat(scale);
+                    out.writeInt(good);
+                    t.optimizer.setStep(step);
+                    t.optimizer.writeMomentBuffersStreaming(out, params, chunkFloats);
                 });
-        log.info(
-                "{} checkpoint(v5+Adam+epoch+pos+scale): {} (resumeEpochIndex={}/{}, seqIndex={})",
-                com.veles.llm.jgpt.util.LogFmt.badge("CKPT"),
-                path,
-                Math.clamp(t.pendingCheckpointEpochIndex, 0, t.config.epochs),
-                t.config.epochs,
-                Math.clamp(t.pendingCheckpointDataLoaderIndex, 0, t.dataLoader.numSequences()));
+        files.put(
+                GenerationCheckpointStore.MODEL_FILE,
+                out -> {
+                    out.writeUTF(GPTModel.MODEL_WEIGHTS_FORMAT_V1);
+                    out.writeInt(params.size());
+                    for (Tensor param : params) {
+                        int[] shape = param.getShape();
+                        out.writeInt(shape.length);
+                        for (int d : shape) {
+                            out.writeInt(d);
+                        }
+                        writeFloatArrayBigEndianChunked(out, param.internalBuffer(), chunkFloats, weightBytes, weightBb);
+                    }
+                });
+        files.put(GenerationCheckpointStore.TOKENIZER_FILE, out -> tokenizer.save(out));
 
-        if (t.checkpointAsyncIo && t.checkpointIoExecutor != null) {
-            List<Tensor> params = t.model.getParameters();
-            List<float[]> weightSnap = new ArrayList<>(params.size());
-            for (Tensor p : params) {
-                weightSnap.add(p.internalBuffer().clone());
-            }
-            t.checkpointIoTail =
-                    t.checkpointIoTail.thenRunAsync(
-                            () -> {
-                                try {
-                                    writeModelWeightsFromSnapshot(t, name, weightSnap);
-                                } catch (IOException e) {
-                                    log.error("Асинхронная запись весов чекпоинта не удалась: {}", name, e);
-                                    return;
-                                }
-                                try {
-                                    CheckpointPruner.pruneAfterSave(dir, name);
-                                } catch (IOException e) {
-                                    log.warn(
-                                            "{} не удалось удалить устаревшие чекпоинты: {}",
-                                            com.veles.llm.jgpt.util.LogFmt.badge("CKPT"),
-                                            e.toString());
-                                }
-                            },
-                            t.checkpointIoExecutor);
-            log.info("{} веса checkpoint '{}' поставлены в очередь асинхронной записи", com.veles.llm.jgpt.util.LogFmt.badge("CKPT"), name);
-        } else {
-            saveModelWeights(t, name);
-            try {
-                CheckpointPruner.pruneAfterSave(dir, name);
-            } catch (IOException e) {
-                log.warn("{} не удалось удалить устаревшие чекпоинты: {}", com.veles.llm.jgpt.util.LogFmt.badge("CKPT"), e.toString());
-            }
+        Path genDir =
+                GenerationCheckpointStore.publish(
+                        dir, new GenerationCheckpointStore.Spec(name, step, ep, seqIdx, bestLoss, files));
+        log.info(
+                "{} поколение checkpoint(v5+Adam+epoch+pos+scale): {} (шаг {}, resumeEpochIndex={}/{}, seqIndex={})",
+                com.veles.llm.jgpt.util.LogFmt.badge("CKPT"),
+                genDir.getFileName(),
+                step,
+                ep,
+                t.config.epochs,
+                seqIdx);
+
+        try {
+            CheckpointPruner.pruneAfterSave(dir, name);
+            GenerationCheckpointStore.pruneGenerations(
+                    dir, CheckpointPruner.keepStepSnapshots(), CheckpointPruner.keepEpochSnapshots());
+        } catch (IOException e) {
+            log.warn(
+                    "{} не удалось удалить устаревшие чекпоинты: {}",
+                    com.veles.llm.jgpt.util.LogFmt.badge("CKPT"),
+                    e.toString());
         }
     }
 

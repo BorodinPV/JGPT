@@ -7,6 +7,8 @@ import com.veles.llm.jgpt.cuda.GpuTensor;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
@@ -529,6 +531,55 @@ public final class AdamOptimizer {
             for (int i = 0; i < len; i++) {
                 out.writeFloat(vBuf[i]);
             }
+        }
+    }
+
+    /**
+     * Потоковая запись моментов (фаза B): чанки D2H прямо из GPU в переиспользуемый буфер, без полного
+     * CPU-снимка m/v ({@link #syncMomentBuffersFromGpu()} не вызывается). Формат байт-в-байт как
+     * {@link #writeMomentBuffers(DataOutputStream, List)} — совместим с {@link #readMomentBuffers}.
+     * Вызывать на потоке обучения после synchronizeStream (одна точка снимка).
+     */
+    public void writeMomentBuffersStreaming(DataOutputStream out, List<Tensor> parameters, int chunkFloats)
+            throws IOException {
+        Objects.requireNonNull(out, "out");
+        Objects.requireNonNull(parameters, "parameters");
+        if (chunkFloats <= 0) {
+            throw new IllegalArgumentException("chunkFloats must be > 0");
+        }
+        out.writeInt(parameters.size());
+        float[] chunk = new float[chunkFloats];
+        byte[] bytes = new byte[chunkFloats * 4];
+        ByteBuffer bb = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
+        for (Tensor param : parameters) {
+            int[] shape = param.getShape();
+            out.writeInt(shape.length);
+            for (int d : shape) {
+                out.writeInt(d);
+            }
+            int len = param.size();
+            streamMoment(out, gpuM.get(param), m.get(param), len, chunk, bytes, bb);
+            streamMoment(out, gpuV.get(param), v.get(param), len, chunk, bytes, bb);
+        }
+    }
+
+    private static void streamMoment(
+            DataOutputStream out, GpuTensor gpu, Tensor host, int len, float[] chunk, byte[] bytes, ByteBuffer bb)
+            throws IOException {
+        int off = 0;
+        while (off < len) {
+            int n = Math.min(chunk.length, len - off);
+            if (gpu != null && !gpu.isClosed()) {
+                gpu.dataBuffer().copyTo(chunk, 0, n, off);
+            } else if (host != null) {
+                System.arraycopy(host.internalBuffer(), off, chunk, 0, n);
+            } else {
+                Arrays.fill(chunk, 0, n, 0f);
+            }
+            bb.clear();
+            bb.asFloatBuffer().put(chunk, 0, n);
+            out.write(bytes, 0, n * 4);
+            off += n;
         }
     }
 

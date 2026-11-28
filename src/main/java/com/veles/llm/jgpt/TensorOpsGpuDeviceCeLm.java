@@ -46,6 +46,28 @@ final class TensorOpsGpuDeviceCeLm {
                 logits.devicePointer(), targets, grad.devicePointer(), batch, seqLen, vocab, gradScale, fp16);
     }
 
+    /**
+     * Loss-only CE (шаг 3): grad-буфер не нужен (nullptr → ядро пропускает запись градиента). Для eval, где
+     * градиенты не используются: без аллокации/clear/записи полного буфера ∂logits.
+     */
+    static float crossEntropySoftmaxGradLossGpuDeviceLossOnly(
+            GpuFloatBuffer logits, float[] targets, int batch, int seqLen, int vocab, boolean fp16) {
+        if (batch <= 0 || seqLen <= 0 || vocab <= 0) {
+            throw new IllegalArgumentException("batch, seqLen, vocab must be positive");
+        }
+        long rows = (long) batch * seqLen;
+        long need = rows * vocab;
+        TensorOpsGpuBufferChecks.requireJniFlatElementCount(MSG_CE_LOGITS_GRAD, need);
+        TensorOpsGpuBufferChecks.requireJniFlatElementCount(MSG_CE_TARGETS_ROWS, rows);
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(logits, NAME_LOGITS), need, NAME_LOGITS);
+        Objects.requireNonNull(targets, NAME_TARGETS);
+        if (targets.length < rows) {
+            throw new IllegalArgumentException("targets too small: need " + rows + " floats, have " + targets.length);
+        }
+        return TensorOpsGPU.crossEntropySoftmaxGradLossGPUDevice(
+                logits.devicePointer(), targets, 0L, batch, seqLen, vocab, 0f, fp16);
+    }
+
     static float crossEntropySoftmaxGradLossGpuDeviceTargetsDevice(
             GpuFloatBuffer logits,
             GpuIntBuffer targets,

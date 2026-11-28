@@ -573,4 +573,18 @@ final class LlmTrainerCrossEntropy {
                 0f,
                 t.fp16Matmul);
     }
+
+    /**
+     * Loss-only eval CE (шаг 3): без grad-буфера (аллокация/clear/запись ∂logits не нужны для eval).
+     * Численно идентичен {@link #evaluateCrossEntropyLossDevice} (тот же расчёт loss), но без памяти/трафика градиента.
+     */
+    static float evaluateCrossEntropyLossDeviceLossOnly(
+            LLMTrainer t, Tensor target, GpuFloatBuffer logitsGpu, int batch, int seqLen, int vocabSize) {
+        int len = batch * seqLen * vocabSize;
+        if (!TensorOpsGPU.shouldUseGpuCrossEntropy(len)) {
+            return 0f;
+        }
+        return TensorOpsGPU.crossEntropySoftmaxGradLossGpuDeviceLossOnly(
+                logitsGpu, target.internalBuffer(), batch, seqLen, vocabSize, t.fp16Matmul);
+    }
 }

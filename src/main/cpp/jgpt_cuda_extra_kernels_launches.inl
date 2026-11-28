@@ -374,8 +374,10 @@ __global__ void cross_entropy_softmax_grad_loss_kernel(const float* logits, cons
     const ptrdiff_t base = (ptrdiff_t)row * (ptrdiff_t)vocab;
     int t = (int)targets_f[row];
     if (t < 0 || t >= vocab) {
-        for (int v = 0; v < vocab; ++v) {
-            grad[base + v] = 0.f;
+        if (grad != nullptr) {
+            for (int v = 0; v < vocab; ++v) {
+                grad[base + v] = 0.f;
+            }
         }
         return;
     }
@@ -391,13 +393,15 @@ __global__ void cross_entropy_softmax_grad_loss_kernel(const float* logits, cons
     atomicAdd(loss_sum, -logProb);
     atomicAdd(valid_count, 1U);
     float invSum = 1.f / sumExp;
-    for (int v = 0; v < vocab; ++v) {
-        float p = expf(logits[base + v] - maxv) * invSum;
-        float g = p;
-        if (v == t) {
-            g -= 1.f;
+    if (grad != nullptr) {
+        for (int v = 0; v < vocab; ++v) {
+            float p = expf(logits[base + v] - maxv) * invSum;
+            float g = p;
+            if (v == t) {
+                g -= 1.f;
+            }
+            grad[base + v] = g * scale;
         }
-        grad[base + v] = g * scale;
     }
 }
 
@@ -415,8 +419,10 @@ __global__ void cross_entropy_softmax_grad_loss_kernel_fp16(const float* logits,
     const ptrdiff_t base = (ptrdiff_t)row * (ptrdiff_t)vocab;
     int t = (int)targets_f[row];
     if (t < 0 || t >= vocab) {
-        for (int v = 0; v < vocab; ++v) {
-            grad[base + v] = 0.f;
+        if (grad != nullptr) {
+            for (int v = 0; v < vocab; ++v) {
+                grad[base + v] = 0.f;
+            }
         }
         return;
     }
@@ -434,14 +440,16 @@ __global__ void cross_entropy_softmax_grad_loss_kernel_fp16(const float* logits,
     atomicAdd(loss_sum, -logProb);
     atomicAdd(valid_count, 1U);
     float invSum = 1.f / sumExp;
-    for (int v = 0; v < vocab; ++v) {
-        float diff = logits[base + v] - maxv;
-        float p = expf(diff) * invSum;
-        float g = p;
-        if (v == t) {
-            g -= 1.f;
+    if (grad != nullptr) {
+        for (int v = 0; v < vocab; ++v) {
+            float diff = logits[base + v] - maxv;
+            float p = expf(diff) * invSum;
+            float g = p;
+            if (v == t) {
+                g -= 1.f;
+            }
+            grad[base + v] = g * scale;
         }
-        grad[base + v] = g * scale;
     }
 }
 
@@ -457,8 +465,10 @@ __global__ void cross_entropy_softmax_grad_loss_kernel_i32(const float* logits, 
     const ptrdiff_t base = (ptrdiff_t)row * (ptrdiff_t)vocab;
     int t = targets_i[row];
     if (t < 0 || t >= vocab) {
-        for (int v = 0; v < vocab; ++v) {
-            grad[base + v] = 0.f;
+        if (grad != nullptr) {
+            for (int v = 0; v < vocab; ++v) {
+                grad[base + v] = 0.f;
+            }
         }
         return;
     }
@@ -474,13 +484,15 @@ __global__ void cross_entropy_softmax_grad_loss_kernel_i32(const float* logits, 
     atomicAdd(loss_sum, -logProb);
     atomicAdd(valid_count, 1U);
     float invSum = 1.f / sumExp;
-    for (int v = 0; v < vocab; ++v) {
-        float p = expf(logits[base + v] - maxv) * invSum;
-        float g = p;
-        if (v == t) {
-            g -= 1.f;
+    if (grad != nullptr) {
+        for (int v = 0; v < vocab; ++v) {
+            float p = expf(logits[base + v] - maxv) * invSum;
+            float g = p;
+            if (v == t) {
+                g -= 1.f;
+            }
+            grad[base + v] = g * scale;
         }
-        grad[base + v] = g * scale;
     }
 }
 
@@ -495,8 +507,10 @@ __global__ void cross_entropy_softmax_grad_loss_kernel_fp16_i32(const float* log
     const ptrdiff_t base = (ptrdiff_t)row * (ptrdiff_t)vocab;
     int t = targets_i[row];
     if (t < 0 || t >= vocab) {
-        for (int v = 0; v < vocab; ++v) {
-            grad[base + v] = 0.f;
+        if (grad != nullptr) {
+            for (int v = 0; v < vocab; ++v) {
+                grad[base + v] = 0.f;
+            }
         }
         return;
     }
@@ -514,14 +528,16 @@ __global__ void cross_entropy_softmax_grad_loss_kernel_fp16_i32(const float* log
     atomicAdd(loss_sum, -logProb);
     atomicAdd(valid_count, 1U);
     float invSum = 1.f / sumExp;
-    for (int v = 0; v < vocab; ++v) {
-        float diff = logits[base + v] - maxv;
-        float p = expf(diff) * invSum;
-        float g = p;
-        if (v == t) {
-            g -= 1.f;
+    if (grad != nullptr) {
+        for (int v = 0; v < vocab; ++v) {
+            float diff = logits[base + v] - maxv;
+            float p = expf(diff) * invSum;
+            float g = p;
+            if (v == t) {
+                g -= 1.f;
+            }
+            grad[base + v] = g * scale;
         }
-        grad[base + v] = g * scale;
     }
 }
 

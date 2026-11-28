@@ -92,17 +92,23 @@ final class LlmTrainerEvalAndSample {
     static float evaluate(LLMTrainer t) {
         DataLoader evalLoader = t.evalDataLoader != null ? t.evalDataLoader : t.dataLoader;
         int saved = evalLoader.getCurrentIndex();
+        int numBatches = evalLoader.numBatches();
+        int bs = evalLoader.getBatchSize();
+        EvalSampling sampling = EvalSampling.resolve(numBatches);
         TokenMeanAcc acc = new TokenMeanAcc();
         int n = 0;
-        int maxBatches = Math.min(64, evalLoader.numBatches());
         boolean deviceLogitsEval = false;
-        for (int i = 0; i < maxBatches && evalLoader.hasMore(); i++) {
+        for (int bi : sampling.batchIndices) {
+            evalLoader.setCurrentIndex(bi * bs);
+            if (!evalLoader.hasMore()) {
+                break;
+            }
             DataLoader.Batch batch = evalLoader.nextBatch();
             int[] inSh = batch.input.getShape();
             int batchSize = inSh[0];
             int seqLen = inSh[1];
             int nrows = batchSize * seqLen;
-            if (i == 0) {
+            if (n == 0) {
                 deviceLogitsEval =
                         t.config.useGpuResident && t.model.canInferLogitsOnDevice(batchSize, seqLen);
             }
@@ -111,7 +117,7 @@ final class LlmTrainerEvalAndSample {
                 t.model.forward(batch.input, false, true, true);
                 GpuFloatBuffer logitsGpu = t.model.deviceLogitsBuffer();
                 batchMean =
-                        LlmTrainerCrossEntropy.evaluateCrossEntropyLossDevice(
+                        LlmTrainerCrossEntropy.evaluateCrossEntropyLossDeviceLossOnly(
                                 t, batch.target, logitsGpu, batchSize, seqLen, t.config.vocabSize);
             } else {
                 Tensor logits = t.model.forward(batch.input, false, t.config.useGpuResident);
@@ -122,6 +128,10 @@ final class LlmTrainerEvalAndSample {
             n++;
         }
         evalLoader.setCurrentIndex(saved);
+        // Метаданные сопоставимости: способ выборки, фактическое число батчей и токенов.
+        t.lastEvalSampling = sampling.label();
+        t.lastEvalBatches = n;
+        t.lastEvalTokens = acc.validTokens();
         // Free VRAM allocated during eval (logits grad buffers)
         t.model.clearDeviceLogitsBuffers();
         if (deviceLogitsEval && n > 0 && TensorOpsGPU.isGpuAvailable()) {
@@ -143,10 +153,12 @@ final class LlmTrainerEvalAndSample {
         }
         float perplexity = (float) Math.exp(loss);
         log.info(
-                "{} перплексия: {} ({})",
+                "{} перплексия: {} ({}) [выборка {} токенов={}]",
                 LogFmt.badge("EVAL"),
                 String.format("%.2f", perplexity),
-                t.evalDataLoader != null ? "hold-out val" : "train stream");
+                t.evalDataLoader != null ? "hold-out val" : "train stream",
+                t.lastEvalSampling,
+                t.lastEvalTokens);
         return loss;
     }
 

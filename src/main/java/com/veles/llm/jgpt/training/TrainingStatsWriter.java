@@ -73,6 +73,10 @@ public final class TrainingStatsWriter {
     private float  lastTrainLoss;
     private int    tokensPerSec;
     private String lr = "-";
+    /** Метаданные выборки eval (шаг 3) для сопоставимости best_loss между прогонами. */
+    private String evalSampling = "-";
+    private int    evalBatches;
+    private long   evalTokens;
     private int    skippedSteps;
     private int    nonFiniteCount;
     private int    oomErrors;
@@ -170,6 +174,13 @@ public final class TrainingStatsWriter {
         write();
     }
 
+    /** Метаданные выборки eval: способ, число батчей, токенов (записываются в stats.json для сопоставимости). */
+    public void setEvalSampling(String sampling, int batches, long tokens) {
+        this.evalSampling = sampling != null ? sampling : "-";
+        this.evalBatches = batches;
+        this.evalTokens = tokens;
+    }
+
     /** Вызывать после вычисления eval loss и перплексии. */
     public void onEval(int step, float loss, float perp, float best) {
         this.lastEvalLoss  = loss;
@@ -237,6 +248,9 @@ public final class TrainingStatsWriter {
         sb.append("  \"current_epoch\": \"").append(currentEpoch).append("\",\n");
         sb.append("  \"best_loss\": ").append(fmt(bestLoss == Float.MAX_VALUE ? 0f : bestLoss)).append(",\n");
         sb.append("  \"last_eval_loss\": ").append(fmt(lastEvalLoss)).append(",\n");
+        sb.append("  \"eval_sampling\": \"").append(escape(evalSampling)).append("\",\n");
+        sb.append("  \"eval_batches\": ").append(evalBatches).append(",\n");
+        sb.append("  \"eval_tokens\": ").append(evalTokens).append(",\n");
         sb.append("  \"last_perplexity\": ").append(fmt(lastPerplexity)).append(",\n");
         sb.append("  \"last_train_loss\": ").append(fmt(lastTrainLoss)).append(",\n");
         sb.append("  \"tokens_per_sec\": ").append(tokensPerSec).append(",\n");

@@ -1800,6 +1800,13 @@ public final class TensorOpsGPU {
                 logits, targets, grad, batch, seqLen, vocab, gradScale, fp16);
     }
 
+    /** Loss-only CE на device без grad-буфера (шаг 3, eval): ядро пропускает запись градиента при nullptr. */
+    public static float crossEntropySoftmaxGradLossGpuDeviceLossOnly(
+            GpuFloatBuffer logits, float[] targets, int batch, int seqLen, int vocab, boolean fp16) {
+        return TensorOpsGpuDeviceCeLm.crossEntropySoftmaxGradLossGpuDeviceLossOnly(
+                logits, targets, batch, seqLen, vocab, fp16);
+    }
+
     /**
      * CE на device; {@link GpuIntBuffer} — int32 target id на каждую строку {@code batch×seqLen}.
      * Возвращаемый loss — среднее по токенам; native слой синхронизирует стрим перед D2H скаляра (безопасно для

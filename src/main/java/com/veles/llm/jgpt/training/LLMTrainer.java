@@ -167,6 +167,12 @@ public final class LLMTrainer {
     final AdamOptimizer optimizer;
     int globalStep;
     float bestLoss;
+    /** Метаданные последнего eval (шаг 3): способ выборки, число батчей, токенов — для сопоставимости best_loss. */
+    String lastEvalSampling = "";
+    int lastEvalBatches;
+    long lastEvalTokens;
+    /** Метод eval, которым получен текущий bestLoss; null — ещё не установлен (принять текущий). */
+    String bestLossEvalSampling;
     /**
      * Линия отсчёта для внешнего graceful shutdown ({@code AllBooksTrain}): после загрузки чекпоинта совпадает с
      * {@link #globalStep}; после {@link #restartOptimizerScheduleForNewPlan} и {@link #resetGlobalStep} — с текущим
@@ -1154,9 +1160,22 @@ public final class LLMTrainer {
                         profiler.armDetailWindow("eval");
                     }
                     if (Float.isFinite(evalLoss)) {
+                        // Сопоставимость: при смене метода eval в пределах сессии прежний best_loss не сравним.
+                        if (bestLossEvalSampling != null
+                                && !bestLossEvalSampling.equals(lastEvalSampling)
+                                && bestLoss < Float.MAX_VALUE) {
+                            log.warn(
+                                    "{} метод eval сменился ({} → {}) — прежний best_loss={} не сравним, сброс для переоценки",
+                                    LogFmt.badge("EVAL"),
+                                    bestLossEvalSampling,
+                                    lastEvalSampling,
+                                    String.format(Locale.ROOT, "%.4f", bestLoss));
+                            bestLoss = Float.MAX_VALUE;
+                        }
                         boolean improvedBest = evalLoss < bestLoss;
                         if (improvedBest) {
                             bestLoss = evalLoss;
+                            bestLossEvalSampling = lastEvalSampling;
                             saveCheckpoint("best");
                             evalsWithoutImprovement = 0;
                         } else if (config.earlyStopEvalPatience > 0) {
@@ -1200,6 +1219,7 @@ public final class LLMTrainer {
                         trainingEventCallback.onEvalCompleted(
                                 epoch + 1, evalLoss, bestLoss, improvedBest);
                         if (trainingStatsWriter != null) {
+                            trainingStatsWriter.setEvalSampling(lastEvalSampling, lastEvalBatches, lastEvalTokens);
                             trainingStatsWriter.onEval(
                                     globalStep,
                                     evalLoss,

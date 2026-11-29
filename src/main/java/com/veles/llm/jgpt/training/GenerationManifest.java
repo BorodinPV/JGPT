@@ -23,6 +23,9 @@ final class GenerationManifest {
     final float bestLoss;
     final long createdMs;
     final Map<String, FileEntry> files;
+    /** Описание eval, которым получен bestLoss (шаг 3): режим/размер выборки и идентичность validation. */
+    final String evalSampling;
+    final String evalValIdentity;
 
     GenerationManifest(
             String name,
@@ -32,6 +35,19 @@ final class GenerationManifest {
             float bestLoss,
             long createdMs,
             Map<String, FileEntry> files) {
+        this(name, globalStep, epochIndex, seqIndex, bestLoss, createdMs, files, null, null);
+    }
+
+    GenerationManifest(
+            String name,
+            int globalStep,
+            int epochIndex,
+            int seqIndex,
+            float bestLoss,
+            long createdMs,
+            Map<String, FileEntry> files,
+            String evalSampling,
+            String evalValIdentity) {
         this.name = name;
         this.globalStep = globalStep;
         this.epochIndex = epochIndex;
@@ -39,6 +55,8 @@ final class GenerationManifest {
         this.bestLoss = bestLoss;
         this.createdMs = createdMs;
         this.files = Map.copyOf(files);
+        this.evalSampling = evalSampling;
+        this.evalValIdentity = evalValIdentity;
     }
 
     record FileEntry(long size, String sha256) {}
@@ -76,7 +94,14 @@ final class GenerationManifest {
         if (files.isEmpty()) {
             throw new IOException("manifest: пустой files: " + file);
         }
-        return new GenerationManifest(name, globalStep, epochIndex, seqIndex, bestLoss, createdMs, files);
+        String evalSampling = asStringOpt(obj.get("evalSampling"));
+        String evalValIdentity = asStringOpt(obj.get("evalValIdentity"));
+        return new GenerationManifest(
+                name, globalStep, epochIndex, seqIndex, bestLoss, createdMs, files, evalSampling, evalValIdentity);
+    }
+
+    private static String asStringOpt(Object o) {
+        return o instanceof String s ? s : null;
     }
 
     String toJson() {
@@ -89,6 +114,12 @@ final class GenerationManifest {
         sb.append("  \"seqIndex\": ").append(seqIndex).append(",\n");
         sb.append("  \"bestLoss\": ").append(bestLoss).append(",\n");
         sb.append("  \"createdMs\": ").append(createdMs).append(",\n");
+        if (evalSampling != null) {
+            sb.append("  \"evalSampling\": ").append(quote(evalSampling)).append(",\n");
+        }
+        if (evalValIdentity != null) {
+            sb.append("  \"evalValIdentity\": ").append(quote(evalValIdentity)).append(",\n");
+        }
         sb.append("  \"files\": {\n");
         int i = 0;
         for (Map.Entry<String, FileEntry> e : files.entrySet()) {

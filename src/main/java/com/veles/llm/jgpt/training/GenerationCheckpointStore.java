@@ -82,7 +82,19 @@ public final class GenerationCheckpointStore {
             int epochIndex,
             int seqIndex,
             float bestLoss,
-            Map<String, LlmTrainerCheckpointIo.IoWriter> files) {}
+            Map<String, LlmTrainerCheckpointIo.IoWriter> files,
+            String evalSampling,
+            String evalValIdentity) {
+        Spec(
+                String name,
+                int globalStep,
+                int epochIndex,
+                int seqIndex,
+                float bestLoss,
+                Map<String, LlmTrainerCheckpointIo.IoWriter> files) {
+            this(name, globalStep, epochIndex, seqIndex, bestLoss, files, null, null);
+        }
+    }
 
     /** Целостное поколение, выбранное для resume. Публичный фасад без утечки внутреннего манифеста. */
     public static final class Generation {
@@ -118,6 +130,15 @@ public final class GenerationCheckpointStore {
             return manifest.name;
         }
 
+        /** Описание eval, которым получен bestLoss поколения (null — неизвестно, legacy). */
+        public String evalSampling() {
+            return manifest.evalSampling;
+        }
+
+        public String evalValIdentity() {
+            return manifest.evalValIdentity;
+        }
+
         GenerationManifest manifest() {
             return manifest;
         }
@@ -149,7 +170,9 @@ public final class GenerationCheckpointStore {
                             spec.seqIndex(),
                             spec.bestLoss(),
                             System.currentTimeMillis(),
-                            entries);
+                            entries,
+                            spec.evalSampling(),
+                            spec.evalValIdentity());
             Path manifestTmp = pending.resolve(MANIFEST_FILE + ".tmp");
             durableWrite(manifestTmp, out -> out.write(manifest.toJson().getBytes(java.nio.charset.StandardCharsets.UTF_8)));
             atomicMove(manifestTmp, pending.resolve(MANIFEST_FILE));

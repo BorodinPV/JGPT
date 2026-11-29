@@ -171,6 +171,8 @@ public final class LLMTrainer {
     String lastEvalSampling = "";
     int lastEvalBatches;
     long lastEvalTokens;
+    /** Идентичность validation (размер/seed/доля) — для сопоставимости best_loss при resume. */
+    String lastEvalValIdentity = "";
     /** Метод eval, которым получен текущий bestLoss; null — ещё не установлен (принять текущий). */
     String bestLossEvalSampling;
     /**
@@ -1446,6 +1448,235 @@ public final class LLMTrainer {
 
     void syncShutdownProgressBaselineFromGlobalStep() {
         shutdownProgressBaselineStep = globalStep;
+    }
+
+    /**
+     * Идентичность validation для сопоставимости best_loss: checksum токенизатора + размер val + seed/доля.
+     * Размер/seed/доля сами по себе не идентифицируют данные (корпус/токенизатор могут измениться) — поэтому
+     * включаем контрольную сумму токенизатора. Состав корпуса добавляет инструмент переоценки.
+     */
+    static String evalValIdentity(DataLoader evalLoader) {
+        // win — число val-ОКОН (numSequences), не документов (документы упакованы в окна; val_docs отдельно).
+        return "tok=" + tokenizerChecksum()
+                + ";win=" + evalLoader.numSequences()
+                + ";seed=" + effectiveValSeed()
+                + ";frac=" + effectiveValFraction();
+    }
+
+    /** Эффективный seed разбиения (env JGPT_VAL_SEED, иначе дефолт 42 — как AllBooksTrain.readValSeed). */
+    private static long effectiveValSeed() {
+        String e = System.getenv("JGPT_VAL_SEED");
+        if (e == null || e.isBlank()) {
+            return 42L;
+        }
+        try {
+            return Long.parseLong(e.trim());
+        } catch (NumberFormatException _) {
+            return 42L;
+        }
+    }
+
+    private static String effectiveValFraction() {
+        String e = System.getenv("JGPT_VAL_FRACTION");
+        return e == null || e.isBlank() ? "0" : e.trim();
+    }
+
+    private static volatile String cachedTokenizerChecksum;
+
+    private static String tokenizerChecksum() {
+        String c = cachedTokenizerChecksum;
+        if (c != null) {
+            return c;
+        }
+        String p = System.getenv("JGPT_TOKENIZER_PATH");
+        java.nio.file.Path f =
+                p != null && !p.isBlank()
+                        ? java.nio.file.Path.of(p)
+                        : java.nio.file.Path.of("checkpoints", "tokenizer_global.bin");
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[1 << 16];
+            try (java.io.InputStream in = java.nio.file.Files.newInputStream(f)) {
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    md.update(buf, 0, n);
+                }
+            }
+            c = java.util.HexFormat.of().formatHex(md.digest());
+        } catch (Exception _) {
+            c = "?";
+        }
+        cachedTokenizerChecksum = c;
+        return c;
+    }
+
+    /**
+     * Шаг 3: сопоставимость best_loss при resume. Если сохранённый best получен другим методом eval/val (или
+     * неизвестен — legacy), переоцениваем веса ИСТОРИЧЕСКОГО best ({@code bestWeights}) текущим методом, а не
+     * текущие загруженные веса (resume может быть из final/step). Так baseline сохраняет смысл best. Загруженные
+     * веса восстанавливаются после оценки. Вызывать после loadCheckpoint, до train().
+     */
+    public void reevaluateBestBaselineIfStale(String savedEvalSampling, String savedValIdentity, Path bestWeights) {
+        if (bestLoss >= Float.MAX_VALUE) {
+            return;
+        }
+        DataLoader evalLoader = evalDataLoader != null ? evalDataLoader : dataLoader;
+        String currentSampling = EvalSampling.resolve(evalLoader.numBatches()).label();
+        String currentValIdentity = evalValIdentity(evalLoader);
+        boolean stale =
+                savedEvalSampling == null
+                        || !savedEvalSampling.equals(currentSampling)
+                        || !java.util.Objects.equals(savedValIdentity, currentValIdentity);
+        if (!stale) {
+            bestLossEvalSampling = currentSampling;
+            return;
+        }
+        log.warn(
+                "{} best_loss={} получен другим eval ({} / {}) — переоценка весов best текущим методом ({} / {})",
+                LogFmt.badge("CKPT"),
+                String.format(Locale.ROOT, "%.4f", bestLoss),
+                savedEvalSampling,
+                savedValIdentity,
+                currentSampling,
+                currentValIdentity);
+        // Оцениваем веса исторического best, а не текущие загруженные (resume может быть из final/step).
+        float[][] backup = null;
+        boolean swapped = false;
+        if (bestWeights != null && java.nio.file.Files.isRegularFile(bestWeights)) {
+            backup = snapshotHostWeights();
+            try {
+                model.loadWeights(bestWeights.toString());
+                swapped = true;
+            } catch (IOException | ClassNotFoundException e) {
+                log.warn(
+                        "{} не удалось загрузить веса best {}: {} — оценка текущих весов",
+                        LogFmt.badge("CKPT"),
+                        bestWeights.getFileName(),
+                        e.toString());
+                restoreHostWeights(backup);
+                backup = null;
+            }
+        }
+        float baseline = LlmTrainerEvalAndSample.evaluate(this);
+        synchronizeTrainingPipelineAfterGpuAuxiliaryInfer("resume-eval");
+        if (swapped) {
+            restoreHostWeights(backup);
+            model.syncGpuResidentWeightsFromHost();
+            TensorOpsGPU.synchronizeStream();
+        }
+        if (Float.isFinite(baseline)) {
+            bestLoss = baseline;
+            bestLossEvalSampling = lastEvalSampling;
+            log.info(
+                    "{} baseline best_loss переоценён (веса {}): {}",
+                    LogFmt.badge("CKPT"),
+                    swapped ? bestWeights.getFileName() : "текущие",
+                    String.format(Locale.ROOT, "%.4f", baseline));
+        }
+    }
+
+    private float[][] snapshotHostWeights() {
+        List<Tensor> ps = model.getParameters();
+        float[][] out = new float[ps.size()][];
+        for (int i = 0; i < ps.size(); i++) {
+            out[i] = ps.get(i).internalBuffer().clone();
+        }
+        return out;
+    }
+
+    private void restoreHostWeights(float[][] backup) {
+        List<Tensor> ps = model.getParameters();
+        for (int i = 0; i < ps.size(); i++) {
+            System.arraycopy(backup[i], 0, ps.get(i).internalBuffer(), 0, backup[i].length);
+        }
+    }
+
+    /**
+     * Шаг 3: переоценка реальных чекпоинтов на одном validation методами legacy64/sample/full. Данные готовятся
+     * вызывающим один раз; здесь последовательно загружаются веса каждого чекпоинта и оцениваются. Результаты
+     * (loss, токены, батчи, время) пишутся в {@code checkpointsDir/reeval_results.json} отдельно от training state.
+     */
+    public java.util.List<java.util.Map<String, Object>> reevalCheckpoints(Path checkpointsDir, String[] names)
+            throws Exception {
+        String modesEnv = System.getenv("JGPT_REEVAL_MODES");
+        String[] modes =
+                modesEnv != null && !modesEnv.isBlank()
+                        ? modesEnv.split(",")
+                        : new String[] {"legacy64", "sample", "full"};
+        java.util.List<java.util.Map<String, Object>> results = new java.util.ArrayList<>();
+        DataLoader evalLoader = evalDataLoader != null ? evalDataLoader : dataLoader;
+        String valIdentity = evalValIdentity(evalLoader);
+        Path out = checkpointsDir.resolve("reeval_results.jsonl");
+        System.setProperty("jgpt.eval.progress", "1");
+        log.info(
+                "[REEVAL] старт: чекпоинты={} режимы={} valIdentity={}",
+                java.util.Arrays.toString(names),
+                java.util.Arrays.toString(modes),
+                valIdentity);
+        try (java.io.BufferedWriter w =
+                java.nio.file.Files.newBufferedWriter(
+                        out,
+                        java.nio.charset.StandardCharsets.UTF_8,
+                        java.nio.file.StandardOpenOption.CREATE,
+                        java.nio.file.StandardOpenOption.TRUNCATE_EXISTING)) {
+            w.write("{\"valIdentity\":\"" + valIdentity.replace("\"", "'") + "\"}");
+            w.newLine();
+            w.flush();
+            for (String name : names) {
+                Path weights = checkpointsDir.resolve("model_" + name + ".bin");
+                if (!java.nio.file.Files.isRegularFile(weights)) {
+                    log.warn("[REEVAL] пропуск {}: нет {}", name, weights.getFileName());
+                    continue;
+                }
+                model.loadWeights(weights.toString());
+                TensorOpsGPU.synchronizeStream();
+                log.info("[REEVAL] загружены веса {}", name);
+                for (String mode : modes) {
+                    System.setProperty("jgpt.eval.mode", mode);
+                    long t0 = System.nanoTime();
+                    float loss = LlmTrainerEvalAndSample.evaluate(this);
+                    TensorOpsGPU.synchronizeStream();
+                    long ms = (System.nanoTime() - t0) / 1_000_000;
+                    java.util.Map<String, Object> row = new java.util.LinkedHashMap<>();
+                    row.put("checkpoint", name);
+                    row.put("mode", mode);
+                    row.put("loss", loss);
+                    row.put("tokens", lastEvalTokens);
+                    row.put("batches", lastEvalBatches);
+                    row.put("sampling", lastEvalSampling);
+                    row.put("timeMs", ms);
+                    results.add(row);
+                    // Инкрементально: строка на диске сразу после замера — прерывание не уничтожает выполненное.
+                    w.write(rowJson(row));
+                    w.newLine();
+                    w.flush();
+                    log.info(
+                            "[REEVAL] {} {}: loss={} токенов={} батчей={} время={} мс (сохранено)",
+                            name,
+                            mode,
+                            String.format(Locale.ROOT, "%.4f", loss),
+                            lastEvalTokens,
+                            lastEvalBatches,
+                            ms);
+                    synchronizeTrainingPipelineAfterGpuAuxiliaryInfer("reeval");
+                }
+            }
+        } finally {
+            System.clearProperty("jgpt.eval.mode");
+            System.clearProperty("jgpt.eval.progress");
+        }
+        log.info("[REEVAL] готово: {} строк в {}", results.size(), out);
+        return results;
+    }
+
+    private static String rowJson(java.util.Map<String, Object> r) {
+        return "{\"checkpoint\":\"" + r.get("checkpoint")
+                + "\",\"mode\":\"" + r.get("mode")
+                + "\",\"loss\":" + String.format(Locale.ROOT, "%.6f", (Float) r.get("loss"))
+                + ",\"tokens\":" + r.get("tokens")
+                + ",\"batches\":" + r.get("batches")
+                + ",\"sampling\":\"" + r.get("sampling")
+                + "\",\"timeMs\":" + r.get("timeMs") + "}";
     }
 
     /** Плановое число шагов оптимизатора за весь прогон ({@code epochs × stepsPerEpoch}). */

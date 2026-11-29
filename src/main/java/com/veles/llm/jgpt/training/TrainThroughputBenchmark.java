@@ -35,6 +35,7 @@ public final class TrainThroughputBenchmark {
         int steps = args.length > 2 ? Integer.parseInt(args[2]) : 200;
         int evalEvery = args.length > 3 ? Integer.parseInt(args[3]) : 100;
         int saveEvery = args.length > 4 ? Integer.parseInt(args[4]) : 200;
+        int accum = args.length > 5 ? Integer.parseInt(args[5]) : 1;
         Files.createDirectories(work);
         if (!TensorOpsGPU.isGpuAvailable()) {
             System.out.println("GPU недоступен — бенчмарк пропущен");
@@ -43,18 +44,19 @@ public final class TrainThroughputBenchmark {
         System.setProperty("jgpt.decoder.gpu.pipeline", "true");
         GpuPendingGradients.cleanupThreadLocal();
         DataLoader.Batch b = fixedBatch(VOCAB, batch, SEQ);
-        long tokensPerStep = (long) batch * SEQ;
+        long tokensPerStep = (long) batch * SEQ * accum;
 
         // (1) Обычные шаги после прогрева.
         GPTModel m1 = new GPTModel(VOCAB, SEQ, DMODEL, HEADS, LAYERS, DFF, true);
-        LLMTrainer t1 = new LLMTrainer(m1, cfg(work.resolve("steady"), batch), loader(batch));
+        LLMTrainer t1 = new LLMTrainer(m1, cfg(work.resolve("steady"), batch, accum), loader(batch));
         for (int i = 0; i < 3; i++) {
-            harnessStep(t1, b);
+            harnessStep(t1, b, accum);
         }
         TensorOpsGPU.synchronizeStream();
+        long peakVramMb = TensorOpsGPU.getGpuMemoryAllocated() / (1024 * 1024);
         long s0 = System.nanoTime();
         for (int i = 0; i < steps; i++) {
-            harnessStep(t1, b);
+            harnessStep(t1, b, accum);
         }
         TensorOpsGPU.synchronizeStream();
         long s1 = System.nanoTime();
@@ -66,14 +68,14 @@ public final class TrainThroughputBenchmark {
 
         // (2) Общая скорость: eval каждые 4 шага, сохранение каждые 6, запись stats каждый шаг.
         GPTModel m2 = new GPTModel(VOCAB, SEQ, DMODEL, HEADS, LAYERS, DFF, true);
-        LLMTrainer t2 = new LLMTrainer(m2, cfg(work.resolve("overall"), batch), loader(batch), loader(batch));
+        LLMTrainer t2 = new LLMTrainer(m2, cfg(work.resolve("overall"), batch, accum), loader(batch), loader(batch));
         for (int i = 0; i < 3; i++) {
-            harnessStep(t2, b);
+            harnessStep(t2, b, accum);
         }
         TensorOpsGPU.synchronizeStream();
         long o0 = System.nanoTime();
         for (int i = 0; i < steps; i++) {
-            harnessStep(t2, b);
+            harnessStep(t2, b, accum);
             if (t2.trainingStatsWriter != null) {
                 t2.trainingStatsWriter.onStep(i + 1, 0, 1, 2.4f, 5e-4f, (int) steadyTps);
             }
@@ -93,25 +95,30 @@ public final class TrainThroughputBenchmark {
         GpuPendingGradients.cleanupThreadLocal();
 
         System.out.printf(Locale.ROOT,
-                "геометрия 139M, batch=%d, seq=%d, steps=%d, evalEvery=%d, saveEvery=%d%n"
+                "геометрия 139M, batch=%d, accum=%d, seq=%d, steps=%d, evalEvery=%d, saveEvery=%d, пик VRAM=%d МиБ%n"
                         + "обычные шаги (после прогрева): %.2f с, %.0f ток/с, %.3f с/шаг%n"
                         + "общая (eval+save+stats):       %.2f с, %.0f ток/с, %.3f с/шаг%n"
                         + "накладные расходы: %.1f%% времени (%.3f с/шаг дополнительно)%n",
-                batch, SEQ, steps, evalEvery, saveEvery,
+                batch, accum, SEQ, steps, evalEvery, saveEvery, peakVramMb,
                 steadySec, steadyTps, steadySec / steps,
                 overallSec, overallTps, overallSec / steps,
                 100.0 * (overallSec - steadySec) / overallSec, (overallSec - steadySec) / steps);
     }
 
-    private static void harnessStep(LLMTrainer t, DataLoader.Batch b) throws Exception {
+    private static void harnessStep(LLMTrainer t, DataLoader.Batch b, int accum) throws Exception {
         GpuPendingGradients.cleanupThreadLocal();
-        LLMTrainer.TestMicrobatchResult r = t.testHarnessForwardCeBackward(b, true);
-        t.testHarnessClipAndOptimizerStep(r.logits, r.ceLoss, 1f);
+        float sum = 0f;
+        LLMTrainer.TestMicrobatchResult last = null;
+        for (int m = 0; m < accum; m++) {
+            last = t.testHarnessForwardCeBackward(b, m == 0);
+            sum += last.ceLoss;
+        }
+        t.testHarnessClipAndOptimizerStep(last.logits, sum / accum, 1f);
     }
 
-    private static TrainingConfig cfg(Path dir, int batch) {
+    private static TrainingConfig cfg(Path dir, int batch, int accum) {
         return new TrainingConfig(
-                VOCAB, SEQ, DMODEL, HEADS, LAYERS, DFF, batch, 1, 1, 0.0005f, 0f, 0.1f, 1.0f,
+                VOCAB, SEQ, DMODEL, HEADS, LAYERS, DFF, batch, accum, 1, 0.0005f, 0f, 0.1f, 1.0f,
                 100_000, 100_000, LearningRateSchedule.CONSTANT, 0f, dir.toString(),
                 100_000, 0, 0, false, 0f, 0, true, true, true, true, false);
     }

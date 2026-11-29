@@ -202,7 +202,9 @@ final class LlmTrainerCheckpointIo {
 
         Path genDir =
                 GenerationCheckpointStore.publish(
-                        dir, new GenerationCheckpointStore.Spec(name, step, ep, seqIdx, bestLoss, files));
+                        dir,
+                        new GenerationCheckpointStore.Spec(
+                                name, step, ep, seqIdx, bestLoss, files, t.lastEvalSampling, t.lastEvalValIdentity));
         log.info(
                 "{} поколение checkpoint(v5+Adam+epoch+pos+scale): {} (шаг {}, resumeEpochIndex={}/{}, seqIndex={})",
                 com.veles.llm.jgpt.util.LogFmt.badge("CKPT"),

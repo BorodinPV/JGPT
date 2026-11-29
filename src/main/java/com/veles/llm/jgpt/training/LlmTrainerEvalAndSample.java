@@ -95,6 +95,9 @@ final class LlmTrainerEvalAndSample {
         int numBatches = evalLoader.numBatches();
         int bs = evalLoader.getBatchSize();
         EvalSampling sampling = EvalSampling.resolve(numBatches);
+        boolean progress = Boolean.getBoolean("jgpt.eval.progress");
+        long progressT0 = System.nanoTime();
+        int progressEvery = Math.max(1, sampling.batchIndices.length / 20);
         TokenMeanAcc acc = new TokenMeanAcc();
         int n = 0;
         boolean deviceLogitsEval = false;
@@ -126,12 +129,20 @@ final class LlmTrainerEvalAndSample {
             LlmTrainerCrossEntropy.fillCeTargetsHostSanitized(t, batch.target, nrows, t.config.vocabSize);
             acc.addBatchMean(batchMean, LlmTrainerCrossEntropy.validCountFromScratch(t, nrows));
             n++;
+            if (progress && (n % progressEvery == 0 || n == sampling.batchIndices.length)) {
+                log.info(
+                        "[EVAL] прогресс {}/{} батчей, {} мс",
+                        n,
+                        sampling.batchIndices.length,
+                        (System.nanoTime() - progressT0) / 1_000_000);
+            }
         }
         evalLoader.setCurrentIndex(saved);
         // Метаданные сопоставимости: способ выборки, фактическое число батчей и токенов.
         t.lastEvalSampling = sampling.label();
         t.lastEvalBatches = n;
         t.lastEvalTokens = acc.validTokens();
+        t.lastEvalValIdentity = LLMTrainer.evalValIdentity(evalLoader);
         // Free VRAM allocated during eval (logits grad buffers)
         t.model.clearDeviceLogitsBuffers();
         if (deviceLogitsEval && n > 0 && TensorOpsGPU.isGpuAvailable()) {

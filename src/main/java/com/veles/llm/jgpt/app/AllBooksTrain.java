@@ -295,8 +295,10 @@ public final class AllBooksTrain {
             if (valFracDocs > 0d) {
                 valPacked = new DataLoader(tokenizer, llm.maxSeqLen, llm.batchSize);
             }
+            boolean reeval = "1".equals(System.getenv("JGPT_REEVAL"));
             PackedDocsStats st =
-                    packDocumentsIntoLoaders(docs, dataLoader, valPacked, llm.maxSeqLen, valFracDocs, valSeedDocs);
+                    packDocumentsIntoLoaders(
+                            docs, dataLoader, valPacked, llm.maxSeqLen, valFracDocs, valSeedDocs, reeval);
             docs.clear();
             log.info(
                     "[DATA] упаковка документов через <eos>: train_docs={} val_docs={} train_tokens={} val_tokens={}"
@@ -309,7 +311,7 @@ public final class AllBooksTrain {
             int nSeq = dataLoader.numSequences();
             log.info("[DATA] всего последовательностей: {} (~{} батчей/эпоха)",
                     nSeq, dataLoader.numBatches());
-            if (nSeq == 0) {
+            if (nSeq == 0 && !reeval) {
                 throw new IllegalStateException(
                         "Нет последовательностей — корпус короче одного окна (нужно >" + llm.maxSeqLen + " токенов)");
             }
@@ -419,6 +421,12 @@ public final class AllBooksTrain {
                 log.info("[CKPT] JGPT_FINETUNE=1 — globalStep сброшен в 0 (дообучение с начала эпох)");
                 trainer.resetGlobalStep();
             }
+            // Сопоставимость best_loss: метод eval/val из manifest поколения (null для legacy → переоценка).
+            String savedEvalSampling = generation.isPresent() ? generation.get().evalSampling() : null;
+            String savedValIdentity = generation.isPresent() ? generation.get().evalValIdentity() : null;
+            // Веса исторического best (shim поколения или legacy model_best.bin) — для сопоставимого baseline.
+            Path bestWeights = checkpointsDir.resolve("model_best.bin");
+            trainer.reevaluateBestBaselineIfStale(savedEvalSampling, savedValIdentity, bestWeights);
         } else if (finetune) {
             log.info("[CKPT] JGPT_FINETUNE=1 — чекпоинт не найден, обучение с нуля");
         }
@@ -428,6 +436,17 @@ public final class AllBooksTrain {
             long totalMb = TensorOpsGPU.getGpuMemoryReserved() / (1024 * 1024);
             log.info("[VRAM] до старта обучения: занято {} МиБ / {} МиБ (свободно {} МиБ)",
                     usedMb, totalMb, totalMb - usedMb);
+        }
+
+        // Eval-only: переоценка реальных чекпоинтов на одном val (данные уже подготовлены), без обучения.
+        if ("1".equals(System.getenv("JGPT_REEVAL"))) {
+            String namesEnv = System.getenv("JGPT_REEVAL_NAMES");
+            String[] names =
+                    namesEnv != null && !namesEnv.isBlank()
+                            ? namesEnv.split(",")
+                            : new String[] {"best", "step_17800", "final"};
+            trainer.reevalCheckpoints(checkpointsDir, names);
+            return;
         }
 
         AtomicBoolean exitCheckpointDone = new AtomicBoolean();
@@ -529,6 +548,16 @@ public final class AllBooksTrain {
      */
     static PackedDocsStats packDocumentsIntoLoaders(
             List<int[]> docs, DataLoader train, DataLoader val, int maxSeqLen, double valFraction, long seed) {
+        return packDocumentsIntoLoaders(docs, train, val, maxSeqLen, valFraction, seed, false);
+    }
+
+    /**
+     * @param valOnly только val-упаковка (переоценка чекпоинтов): train-окна не строятся, пик RAM ~вдвое ниже
+     *                (иначе global OOM при 31 ГБ RAM + IDEA — упаковка train+val давала RSS ~22 ГБ).
+     */
+    static PackedDocsStats packDocumentsIntoLoaders(
+            List<int[]> docs, DataLoader train, DataLoader val, int maxSeqLen, double valFraction, long seed,
+            boolean valOnly) {
         int n = docs.size();
         boolean[] isVal = new boolean[n];
         int valDocs = 0;
@@ -558,8 +587,8 @@ public final class AllBooksTrain {
                 valTokens = 0;
             }
         }
-        log.info("[DATA] упаковка в окна без полного concat ({} документов)", String.format("%,d", n));
-        long trainTokens = train.loadPackedDocuments(docs, isVal, false);
+        log.info("[DATA] упаковка в окна без полного concat ({} документов, valOnly={})", String.format("%,d", n), valOnly);
+        long trainTokens = valOnly ? 0L : train.loadPackedDocuments(docs, isVal, false);
         if (valDocs > 0) {
             long packedVal = val.loadPackedDocuments(docs, isVal, true);
             if (packedVal != valTokens) {

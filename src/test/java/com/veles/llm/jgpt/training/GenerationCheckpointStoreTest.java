@@ -183,6 +183,22 @@ final class GenerationCheckpointStoreTest {
         assertTrue(Files.exists(f2));
     }
 
+    @Test
+    void manifestCarriesEvalMetadata(@TempDir Path dir) throws IOException {
+        Map<String, LlmTrainerCheckpointIo.IoWriter> files = new LinkedHashMap<>();
+        files.put(GenerationCheckpointStore.CHECKPOINT_FILE, out -> out.write(1));
+        files.put(GenerationCheckpointStore.MODEL_FILE, out -> out.write(2));
+        files.put(GenerationCheckpointStore.TOKENIZER_FILE, out -> out.write(3));
+        GenerationCheckpointStore.publish(
+                dir,
+                new GenerationCheckpointStore.Spec(
+                        "best", 100, 0, 5, 2.5f, files, "sample:64/28525", "n=116841385;seed=42;frac=0.05"));
+
+        GenerationCheckpointStore.Generation g = GenerationCheckpointStore.findResume(dir).orElseThrow();
+        assertEquals("sample:64/28525", g.evalSampling());
+        assertEquals("n=116841385;seed=42;frac=0.05", g.evalValIdentity());
+    }
+
     private static Path publish(Path dir, String name, int step, String payload) throws IOException {
         Map<String, LlmTrainerCheckpointIo.IoWriter> files = new LinkedHashMap<>();
         byte[] ck = ("checkpoint:" + name + ":" + step + ":" + payload).getBytes(StandardCharsets.UTF_8);

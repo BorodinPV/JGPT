@@ -229,6 +229,22 @@ public final class TensorOpsGPU {
             float beta);
 
     /**
+     * Device GEMM с A уже в FP16 ({@code dAh} — half-слот кэша активаций): конвертируется только B (float→half),
+     * A подаётся в cuBLAS как есть. Устраняет round-trip half→float→half для активаций (шаг 4). Вызывать только
+     * при {@link #useFp16Matmul()}; C остаётся FP32.
+     */
+    public static native void matmulGPUDeviceExAh(
+            long dAh,
+            long dB,
+            long dC,
+            int M,
+            int K,
+            int N,
+            boolean transposeA,
+            boolean transposeB,
+            float beta);
+
+    /**
      * Три независимых GEMM (как три раза {@link #matmulGpuDeviceEx} без транспонирования) с общим {@code xNorm [M×K]};
      * веса {@code Wq, Wk, Wv [K×N]}; выходы {@code Q, K, V [M×N]}. Реализация: D2D упаковка весов и один
      * {@code cublasGemmStridedBatchedEx} FP16 (при {@link #useFp16Matmul()}) или {@code cublasSgemmStridedBatched}.
@@ -1638,6 +1654,32 @@ public final class TensorOpsGPU {
             boolean transposeB,
             float beta) {
         TensorOpsGpuDeviceGemm.matmulGpuDeviceEx(a, b, c, M, K, N, transposeA, transposeB, beta);
+    }
+
+    /** GEMM с A уже в FP16 (half-слот кэша активаций): конвертируется только B. Шаг 4, только при useFp16Matmul(). */
+    public static void matmulGpuDeviceExAh(
+            long dAh,
+            GpuFloatBuffer b,
+            GpuFloatBuffer c,
+            int M,
+            int K,
+            int N,
+            boolean transposeA,
+            boolean transposeB) {
+        TensorOpsGpuDeviceGemm.matmulGpuDeviceExAh(dAh, b, c, M, K, N, transposeA, transposeB, 0f);
+    }
+
+    public static void matmulGpuDeviceExAh(
+            long dAh,
+            GpuFloatBuffer b,
+            GpuFloatBuffer c,
+            int M,
+            int K,
+            int N,
+            boolean transposeA,
+            boolean transposeB,
+            float beta) {
+        TensorOpsGpuDeviceGemm.matmulGpuDeviceExAh(dAh, b, c, M, K, N, transposeA, transposeB, beta);
     }
 
     /**

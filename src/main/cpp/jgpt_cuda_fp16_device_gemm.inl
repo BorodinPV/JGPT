@@ -118,6 +118,65 @@ cublasStatus_t jgpt_cublas_device_gemm_rowmajor(
             CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 }
 
+cublasStatus_t jgpt_cublas_device_gemm_rowmajor_ah(
+        cublasHandle_t handle,
+        int transposeA,
+        int transposeB,
+        int M,
+        int K,
+        int N,
+        const __half* A,
+        const float* B,
+        float* C,
+        float alpha,
+        float beta) {
+    if (handle == nullptr || A == nullptr || B == nullptr || C == nullptr || M <= 0 || K <= 0 || N <= 0) {
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if (!g_device_fp16_gemm.load(std::memory_order_relaxed)) {
+        /* Ah-путь вызывается только при FP16 GEMM (Java guard); Sgemm-fallback здесь не поддерживается. */
+        return CUBLAS_STATUS_NOT_SUPPORTED;
+    }
+    cublasOperation_t opA = transposeA ? CUBLAS_OP_T : CUBLAS_OP_N;
+    cublasOperation_t opB = transposeB ? CUBLAS_OP_T : CUBLAS_OP_N;
+    int lda = transposeA ? M : K;
+    int ldb = transposeB ? K : N;
+    const size_t nelemB = (size_t) K * (size_t) N;
+    if (jgpt_alloc_n_elem_overflows(nelemB, sizeof(__half))) {
+        return CUBLAS_STATUS_ALLOC_FAILED;
+    }
+    /* A уже half — staging только B (переиспользуемый TLS Bh, без аллокаций на вызов). */
+    if (!tl_dev_fp16_Bh.grow_to_fit(nelemB * sizeof(__half))) {
+        return CUBLAS_STATUS_ALLOC_FAILED;
+    }
+    __half* Bh = static_cast<__half*>(tl_dev_fp16_Bh.ptr);
+    if (Bh == nullptr) {
+        return CUBLAS_STATUS_ALLOC_FAILED;
+    }
+    jgpt_cuda_ensure_stream();
+    launch_float_to_half_n(B, Bh, nelemB);
+    return cublasGemmEx(
+            handle,
+            opB,
+            opA,
+            N,
+            M,
+            K,
+            &alpha,
+            Bh,
+            CUDA_R_16F,
+            ldb,
+            A,
+            CUDA_R_16F,
+            lda,
+            &beta,
+            C,
+            CUDA_R_32F,
+            N,
+            CUBLAS_COMPUTE_32F_FAST_16F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+}
+
 cublasStatus_t jgpt_cublas_device_gemm_strided_colmajor(
         cublasHandle_t handle,
         cublasOperation_t transa,

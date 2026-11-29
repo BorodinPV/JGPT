@@ -633,6 +633,39 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_matmulGPUDeviceEx(
     }
 }
 
+JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_matmulGPUDeviceExAh(
+    JNIEnv* env, jclass clazz,
+    jlong dAh, jlong dB, jlong dC, jint M, jint K, jint N, jboolean transposeA, jboolean transposeB, jfloat betaIn) {
+    (void) env; (void) clazz;
+    if (M <= 0 || K <= 0 || N <= 0 || dAh == 0 || dB == 0 || dC == 0) return;
+
+    jgpt_cuda_ensure_stream();
+    const __half* pdA = reinterpret_cast<const __half*>(static_cast<uintptr_t>(dAh));
+    float* pdB = reinterpret_cast<float*>(static_cast<uintptr_t>(dB));
+    float* pdC = reinterpret_cast<float*>(static_cast<uintptr_t>(dC));
+
+    cublasHandle_t handle = get_cublas_handle();
+    if (handle == nullptr) {
+        fprintf(stderr, "TensorOpsGPU: cuBLAS handle unavailable (matmulGPUDeviceExAh)\n");
+        return;
+    }
+    cublasStatus_t st = jgpt_cublas_device_gemm_rowmajor_ah(
+            handle,
+            transposeA ? 1 : 0,
+            transposeB ? 1 : 0,
+            M,
+            K,
+            N,
+            pdA,
+            pdB,
+            pdC,
+            1.0f,
+            static_cast<float>(betaIn));
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        fprintf(stderr, "cuBLAS device GEMM ExAh error: status %d\n", (int) st);
+    }
+}
+
 JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_ensureStridedBatchedPackScratch0(
     JNIEnv* env,
     jclass clazz,

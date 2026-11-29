@@ -917,6 +917,16 @@ public final class TransformerBackward {
         return true;
     }
 
+    /**
+     * Half-input GEMM путь (шаг 4) активен при FP16-кэше + FP16 GEMM. Toggle {@code -Djgpt.fp16.ahDisabled=true}
+     * форсирует прежний float-staging путь при тех же FP16-настройках — для парной проверки до/после.
+     */
+    private static boolean ahPathEnabled(BlockActivationCacheDevice cache) {
+        return cache.isFp16ActivationStorage()
+                && TensorOpsGPU.useFp16Matmul()
+                && !Boolean.getBoolean("jgpt.fp16.ahDisabled");
+    }
+
     private static void fusedFfnNormResidualBackwardGpuDevice(
             GpuFloatBuffer dGradOut,
             BlockActivationCacheDevice cache,
@@ -941,7 +951,6 @@ public final class TransformerBackward {
         synchronized (ws.exclusiveUseLock()) {
             ws.ensureFfnNorm2(rows, dModel, dInt);
             int plane = rows * dModel;
-            cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.X_NORM2, ws.getXFlat(), plane);
             ws.getGradOut().copyFromDevice(dGradOut, plane);
             cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.X_RES1, ws.getXRes1(), plane);
             if (!useResidentW) {
@@ -1011,8 +1020,17 @@ public final class TransformerBackward {
                     true,
                     1f);
 
-            TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDH1(), ws.getDW1(), dModel, rows, dInt, true, false);
-            TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDGate(), ws.getDW3(), dModel, rows, dInt, true, false);
+            // Шаг 4: A=X_NORM2 уже half в кэше → half-input GEMM (конвертируется только градиент B),
+            // без round-trip half→float→half. Guard: FP16-кэш + FP16 GEMM; иначе прежний float-путь.
+            if (ahPathEnabled(cache)) {
+                long xNorm2Ah = cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.X_NORM2);
+                TensorOpsGPU.matmulGpuDeviceExAh(xNorm2Ah, ws.getDH1(), ws.getDW1(), dModel, rows, dInt, true, false);
+                TensorOpsGPU.matmulGpuDeviceExAh(xNorm2Ah, ws.getDGate(), ws.getDW3(), dModel, rows, dInt, true, false);
+            } else {
+                cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.X_NORM2, ws.getXFlat(), plane);
+                TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDH1(), ws.getDW1(), dModel, rows, dInt, true, false);
+                TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDGate(), ws.getDW3(), dModel, rows, dInt, true, false);
+            }
 
             TensorOpsGPU.rmsNormBackwardResidualGpuDevice(
                     ws.getDXNorm2(),
@@ -1061,7 +1079,6 @@ public final class TransformerBackward {
         synchronized (ws.exclusiveUseLock()) {
             ws.ensure(batch, numHeads, seqLen, dModel);
             int plane = rows * dModel;
-            cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.X_NORM1, ws.getXFlat(), plane);
             ws.getGradOutFlat().copyFromDevice(dGradOut, plane);
             /*
              * GradOutFlat используется только веткой attention (Wo и далее); residual dGradXRes1 → dGradXIn
@@ -1086,8 +1103,6 @@ public final class TransformerBackward {
                 cache.copySlotToDeviceFloat(
                         BlockActivationCacheDevice.SlotId.ATTN_PROBS, ws.getProbs(), batchHeads * seqLen * seqLen);
             }
-            cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.ATTN_CONCAT, ws.getConcat(), plane);
-
             TensorOpsGPU.matmulGpuDeviceEx(
                     ws.getGradOutFlat(),
                     useResidentW ? attnResident.wo() : ws.getWo(),
@@ -1218,11 +1233,23 @@ public final class TransformerBackward {
                     true,
                     1f);
 
-            TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDQ(), ws.getGradWq(), dModel, rows, dModel, true, false);
-            TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDK(), ws.getGradWk(), dModel, rows, dModel, true, false);
-            TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDV(), ws.getGradWv(), dModel, rows, dModel, true, false);
-            TensorOpsGPU.matmulGpuDeviceEx(
-                    ws.getConcat(), ws.getGradOutFlat(), ws.getGradWo(), dModel, rows, dModel, true, false);
+            // Шаг 4: A=X_NORM1/ATTN_CONCAT уже half в кэше → half-input GEMM (конвертируется только градиент B).
+            if (ahPathEnabled(cache)) {
+                long xNorm1Ah = cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.X_NORM1);
+                TensorOpsGPU.matmulGpuDeviceExAh(xNorm1Ah, ws.getDQ(), ws.getGradWq(), dModel, rows, dModel, true, false);
+                TensorOpsGPU.matmulGpuDeviceExAh(xNorm1Ah, ws.getDK(), ws.getGradWk(), dModel, rows, dModel, true, false);
+                TensorOpsGPU.matmulGpuDeviceExAh(xNorm1Ah, ws.getDV(), ws.getGradWv(), dModel, rows, dModel, true, false);
+                long concatAh = cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.ATTN_CONCAT);
+                TensorOpsGPU.matmulGpuDeviceExAh(concatAh, ws.getGradOutFlat(), ws.getGradWo(), dModel, rows, dModel, true, false);
+            } else {
+                cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.X_NORM1, ws.getXFlat(), plane);
+                cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.ATTN_CONCAT, ws.getConcat(), plane);
+                TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDQ(), ws.getGradWq(), dModel, rows, dModel, true, false);
+                TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDK(), ws.getGradWk(), dModel, rows, dModel, true, false);
+                TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDV(), ws.getGradWv(), dModel, rows, dModel, true, false);
+                TensorOpsGPU.matmulGpuDeviceEx(
+                        ws.getConcat(), ws.getGradOutFlat(), ws.getGradWo(), dModel, rows, dModel, true, false);
+            }
 
             dGradX.copyFromDevice(ws.getGradX(), rows * dModel);
             GpuPendingGradients.accumulate(gradWq, ws.getGradWq(), dModel * dModel);

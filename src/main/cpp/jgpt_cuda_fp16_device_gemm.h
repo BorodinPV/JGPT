@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cublas_v2.h>
+#include <cuda_fp16.h>
 #include <cstddef>
 
 #ifdef __cplusplus
@@ -26,6 +27,24 @@ cublasStatus_t jgpt_cublas_device_gemm_rowmajor(
         int K,
         int N,
         const float* A,
+        const float* B,
+        float* C,
+        float alpha,
+        float beta);
+
+/**
+ * Row-major GEMM с A уже в FP16 (half-слот кэша активаций): конвертируется только B (float→half),
+ * A подаётся в {@code cublasGemmEx} как есть — устраняет round-trip half→float→half для активаций.
+ * Вызывается только при включённом FP16 GEMM (Java guard {@code useFp16Matmul()}); иначе NOT_SUPPORTED.
+ */
+cublasStatus_t jgpt_cublas_device_gemm_rowmajor_ah(
+        cublasHandle_t handle,
+        int transposeA,
+        int transposeB,
+        int M,
+        int K,
+        int N,
+        const __half* A,
         const float* B,
         float* C,
         float alpha,

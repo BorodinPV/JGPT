@@ -84,6 +84,28 @@ final class TensorOpsGpuDeviceGemm {
                 beta);
     }
 
+    static void matmulGpuDeviceExAh(
+            long dAh,
+            GpuFloatBuffer b,
+            GpuFloatBuffer c,
+            int m,
+            int k,
+            int n,
+            boolean transposeA,
+            boolean transposeB,
+            float beta) {
+        if (m <= 0 || k <= 0 || n <= 0) {
+            throw new IllegalArgumentException("M, K, N must be positive");
+        }
+        if (dAh == 0) {
+            throw new IllegalArgumentException("dAh (half A) must be non-zero");
+        }
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(b, "b"), (long) k * n, "b");
+        TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(c, "c"), (long) m * n, "c");
+        TensorOpsGPU.matmulGPUDeviceExAh(
+                dAh, b.devicePointer(), c.devicePointer(), m, k, n, transposeA, transposeB, beta);
+    }
+
     static void matmulGpuDeviceQkvProjections(
             GpuFloatBuffer xNorm,
             GpuFloatBuffer wq,

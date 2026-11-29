@@ -25,6 +25,10 @@ import org.slf4j.LoggerFactory;
  * и сбрасывается в {@code 0f} перед JNI (см. {@link TensorOpsGpuCrossEntropyHost}).
  */
 public final class TensorOpsGPU {
+    /** Optional persistent FP16 mirror of a model's FP32 matrix. Register before graph capture. */
+    public static native boolean registerFp16Weight(long pointer, long count);
+    public static native void refreshFp16Weight(long pointer);
+
     private static final Logger log = LoggerFactory.getLogger(TensorOpsGPU.class);
 
     private TensorOpsGPU() {

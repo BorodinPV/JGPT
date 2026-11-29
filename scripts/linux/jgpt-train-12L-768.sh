@@ -12,6 +12,9 @@ unless it is absolute.
 
 --check     Check input paths and print the run configuration.
 --no-build  Use the existing build/libjgpt_cuda.so.
+
+LM tokens are cached under data/cache/pretrain. JGPT_TOKEN_CACHE=0 uses
+the old in-memory loader. JGPT_LINUX_JAVA_MEM overrides the cached mode's -Xmx8g.
 HELP
 }
 
@@ -70,10 +73,17 @@ log_file="$root/training_12L_768.log"
 export JGPT_FINETUNE=0
 export JGPT_IF_STEP_BEYOND_PLAN=fail
 export JGPT_ALLOW_NO_GPU=0
+# Disk token cache keeps the corpus outside heap; bound JVM memory on this 32 GiB machine.
+if [[ "${JGPT_TOKEN_CACHE:-1}" != "0" ]]; then
+    export JGPT_JAVA_MEM="${JGPT_LINUX_JAVA_MEM:--Xmx8g}"
+elif [[ -n "${JGPT_LINUX_JAVA_MEM:-}" ]]; then
+    export JGPT_JAVA_MEM="$JGPT_LINUX_JAVA_MEM"
+fi
 printf '[12L-768] Corpus: %s\n[12L-768] Checkpoints: %s\n[12L-768] Tokenizer: %s\n[12L-768] Log: %s\n' \
     "$data_dir" "$checkpoints" "$tokenizer" "$log_file"
 printf '[12L-768] seq=%s batch=%s accum=%s dropout=%s loss=%s\n' \
     "$JGPT_MAX_SEQ_LEN" "$JGPT_BATCH_SIZE" "$JGPT_ACCUMULATION_STEPS" "$JGPT_DROPOUT" "$JGPT_TRAIN_LOSS_MODE"
+printf '[12L-768] token_cache=%s  Java memory=%s\n' "${JGPT_TOKEN_CACHE:-1}" "$JGPT_JAVA_MEM"
 (( ! check_only )) || exit 0
 
 if (( ! skip_build )); then

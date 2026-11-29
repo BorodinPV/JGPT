@@ -18,10 +18,9 @@ import java.util.Map;
 /**
  * Шаг 4: парная проверка half-input GEMM (Ah) на РЕАЛЬНОМ чекпоинте step_17800. Один и тот же чекпоинт, батчи,
  * токенизатор и FP16-настройки; toggle {@code jgpt.fp16.ahDisabled} переключает Ah ↔ прежний float-staging.
- * Сравниваются loss, градиенты (после backward) и веса после шага Adam. Ah бит-в-бит идентичен float-staging
- * (half→float→half无损), поэтому ожидается нулевое расхождение.
+ * Сравниваются loss, градиенты (после backward) и веса после шага Adam. Округление FP16 сохраняется, но разные GEMM-пути могут давать небольшой FP32-шум.
  *
- * <p>Запуск: {@code java ... com.veles.llm.jgpt.training.Fp16AhPairedCheck [checkpointDir] [batch]}.
+ * <p>Запуск: {@code java ... com.veles.llm.jgpt.training.Fp16AhPairedCheck [checkpointDir] [batch] [weights]}.
  */
 public final class Fp16AhPairedCheck {
 
@@ -46,43 +45,61 @@ public final class Fp16AhPairedCheck {
         }
         System.setProperty("jgpt.decoder.gpu.pipeline", "true");
         GpuPendingGradients.cleanupThreadLocal();
-        DataLoader.Batch b = fixedBatch(VOCAB, batch, SEQ);
+        DataLoader.Batch b = corpusBatch(ckptDir, batch);
 
-        GPTModel model = new GPTModel(VOCAB, SEQ, DMODEL, HEADS, LAYERS, DFF, true);
+        boolean weightMirror = args.length > 2 && args[2].equals("weights");
+        String property = weightMirror ? "jgpt.fp16.weightCache" : "jgpt.fp16.ahDisabled";
+        String previous = System.getProperty(property);
         try {
-            System.setProperty("jgpt.fp16.ahDisabled", "false");
-            Snapshot ahOn = run(model, weights, b, batch);
-            System.setProperty("jgpt.fp16.ahDisabled", "true");
-            Snapshot ahOff = run(model, weights, b, batch);
-            System.clearProperty("jgpt.fp16.ahDisabled");
-
+            System.setProperty(property, weightMirror ? "true" : "false");
+            Snapshot ahOn = runFresh(weights, b, batch);
+            System.setProperty(property, weightMirror ? "false" : "true");
+            Snapshot ahOff = runFresh(weights, b, batch);
             double gradRel = Math.abs(ahOn.gradChecksum - ahOff.gradChecksum) / Math.max(1e-9, ahOff.gradChecksum);
             System.out.printf(Locale.ROOT,
                     "парная проверка step_17800 (batch=%d, FP16 cache+matmul):%n"
-                            + "  loss:  Ah=%.6f  float-staging=%.6f  |Δ|=%.3e%n"
-                            + "  grads max|Δ|=%.3e абс, отн.checksum=%.3e (Ah=%.3f, float=%.3f)%n"
+                            + "  loss:  optimized=%.6f  reference=%.6f  |Δ|=%.3e%n"
+                            + "  grads max|Δ|=%.3e абс, отн.checksum=%.3e (optimized=%.3f, reference=%.3f)%n"
                             + "  веса после Adam max|Δ|=%.3e%n",
                     batch, ahOn.loss, ahOff.loss, Math.abs(ahOn.loss - ahOff.loss),
                     maxDiff(ahOn.grads, ahOff.grads), gradRel, ahOn.gradChecksum, ahOff.gradChecksum,
                     maxDiff(ahOn.weights, ahOff.weights));
-            // Допуск отражает шум накопления FP32 cuBLAS (разный выбор kernel при разном выравнивании A):
+            // Допуск учитывает наблюдаемые различия FP32-накопления между путями GEMM:
             // измерено loss ~1e-6, grads ~2e-4 абс / ~1e-11 отн, веса ~5e-7. Не бит-в-бит на 139M.
-            boolean ok = Math.abs(ahOn.loss - ahOff.loss) < 1e-5
+            float logitsDiff = maxDiff(new float[][] {ahOn.logits}, new float[][] {ahOff.logits});
+            System.out.printf("  logits max|Δ|=%.3e, next-step loss |Δ|=%.3e%n",
+                    logitsDiff, Math.abs(ahOn.nextLoss - ahOff.nextLoss));
+            boolean ok = Float.isFinite(logitsDiff) && logitsDiff < 1e-4
+                    && Math.abs(ahOn.nextLoss - ahOff.nextLoss) < 1e-4
+                    && Math.abs(ahOn.loss - ahOff.loss) < 1e-5
                     && maxDiff(ahOn.grads, ahOff.grads) < 1e-3
                     && gradRel < 1e-6
                     && maxDiff(ahOn.weights, ahOff.weights) < 1e-5;
-            System.out.println(ok ? "ПАРНАЯ ПРОВЕРКА: Ah ≡ float-staging в пределах шума cuBLAS FP32" : "ПАРНАЯ ПРОВЕРКА: РАСХОЖДЕНИЕ сверх шума");
+            System.out.println(ok ? "ПАРНАЯ ПРОВЕРКА: PASSED (" + property + ")" : "ПАРНАЯ ПРОВЕРКА: FAILED (" + property + ")");
             if (!ok) {
                 System.exit(1);
             }
         } finally {
+            if (previous == null) System.clearProperty(property);
+            else System.setProperty(property, previous);
+        }
+    }
+
+    private static Snapshot runFresh(Path weights, DataLoader.Batch batchData, int batch) throws Exception {
+        GPTModel model = new GPTModel(VOCAB, SEQ, DMODEL, HEADS, LAYERS, DFF, true);
+        try {
+            return run(model, weights, batchData, batch);
+        } finally {
             model.closeGpuResidentWeights();
             GpuPendingGradients.cleanupThreadLocal();
+            com.veles.llm.jgpt.ops.GpuWorkspaceCleanup.releaseAllGpuWorkspacesThreadLocal();
         }
     }
 
     private static final class Snapshot {
         float loss;
+        float nextLoss;
+        float[] logits;
         float[][] grads;
         float[][] weights;
         double gradChecksum;
@@ -92,11 +109,17 @@ public final class Fp16AhPairedCheck {
         model.loadWeights(weights.toString());
         TensorOpsGPU.synchronizeStream();
         LLMTrainer trainer = new LLMTrainer(model, cfg(batch), loader(batch));
+        Path state = weights.resolveSibling(weights.getFileName().toString().replace("model_", "checkpoint_"));
+        if (Files.isRegularFile(state)) trainer.loadCheckpoint(state.toString());
         GpuPendingGradients.cleanupThreadLocal();
+        Snapshot s = new Snapshot();
+        // Capture inference logits before backward can reuse the device logits storage.
+        model.forward(b.input, false, true, true);
+        s.logits = new float[batch * SEQ * VOCAB];
+        model.deviceLogitsBuffer().copyTo(s.logits, 0, s.logits.length);
+        model.prepareForTrainingAfterInteractiveGeneration();
         LLMTrainer.TestMicrobatchResult r = trainer.testHarnessForwardCeBackward(b, true);
         TensorOpsGPU.synchronizeStream();
-
-        Snapshot s = new Snapshot();
         s.loss = r.ceLoss;
         // Градиенты после backward (D2H в host-массивы для сравнения).
         Map<Tensor, GpuTensor> gpuMap = model.gpuTensorByTrainableParameter();
@@ -117,13 +140,18 @@ public final class Fp16AhPairedCheck {
         }
         s.gradChecksum = checksum;
 
-        trainer.testHarnessClipAndOptimizerStep(r.logits, r.ceLoss, 1f);
+        if (!trainer.testHarnessClipAndOptimizerStep(r.logits, r.ceLoss, 1f)) {
+            throw new IllegalStateException("Optimizer step was skipped");
+        }
         TensorOpsGPU.synchronizeStream();
         model.syncWeightsFromGpu(gpuMap);
         s.weights = new float[params.size()][];
         for (int i = 0; i < params.size(); i++) {
             s.weights[i] = params.get(i).internalBuffer().clone();
         }
+        GpuPendingGradients.cleanupThreadLocal();
+        s.nextLoss = trainer.testHarnessForwardCeBackward(b, true).ceLoss;
+        trainer.optimizer.releaseGpuMomentBuffers();
         GpuPendingGradients.cleanupThreadLocal();
         return s;
     }
@@ -151,12 +179,23 @@ public final class Fp16AhPairedCheck {
         return dl;
     }
 
-    private static DataLoader.Batch fixedBatch(int vocab, int batch, int seq) {
-        Tensor input = new Tensor(new int[] {batch, seq});
-        Tensor target = new Tensor(new int[] {batch, seq});
+    private static DataLoader.Batch corpusBatch(Path checkpointDir, int batch) throws Exception {
+        Path root = checkpointDir.toAbsolutePath().normalize().getParent().getParent();
+        BPETokenizer tokenizer = BPETokenizer.load(root.resolve("checkpoints/tokenizer_wide_16k.bin").toString());
+        Path corpus = root.resolve("data/books/pretrain_txt");
+        var ids = new java.util.ArrayList<Integer>();
+        try (var files = Files.walk(corpus)) {
+            var iterator = files.filter(p -> p.toString().endsWith(".txt")).sorted().iterator();
+            while (ids.size() < batch * SEQ + 1 && iterator.hasNext()) {
+                for (int token : tokenizer.encode(Files.readString(iterator.next()), true)) ids.add(token);
+            }
+        }
+        if (ids.size() < batch * SEQ + 1) throw new IllegalStateException("Insufficient corpus tokens");
+        Tensor input = new Tensor(new int[] {batch, SEQ});
+        Tensor target = new Tensor(new int[] {batch, SEQ});
         for (int i = 0; i < input.size(); i++) {
-            input.internalBuffer()[i] = (i * 13 + 7) % vocab;
-            target.internalBuffer()[i] = (i * 5 + 3) % vocab;
+            input.internalBuffer()[i] = ids.get(i);
+            target.internalBuffer()[i] = ids.get(i + 1);
         }
         return new DataLoader.Batch(input, target);
     }

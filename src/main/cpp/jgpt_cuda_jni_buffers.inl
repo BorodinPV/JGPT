@@ -187,6 +187,7 @@ JNIEXPORT jlong JNICALL Java_com_veles_llm_jgpt_GpuFloatBuffer_nativeAlloc(JNIEn
 }
 
 JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_GpuFloatBuffer_nativeFree(JNIEnv* env, jclass clazz, jlong ptr) {
+    jgpt_fp16_weight_remove(reinterpret_cast<const float*>(static_cast<uintptr_t>(ptr)));
     jgpt_cuda_device_buffer_free(env, clazz, ptr, "GpuFloatBuffer.nativeFree");
 }
 

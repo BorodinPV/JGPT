@@ -3,6 +3,7 @@ package com.veles.llm.jgpt.app;
 import com.veles.llm.jgpt.TensorOpsGPU;
 import com.veles.llm.jgpt.data.BPETokenizer;
 import com.veles.llm.jgpt.data.DataLoader;
+import com.veles.llm.jgpt.data.PackedTokenCache;
 import com.veles.llm.jgpt.data.SftCorpus;
 import com.veles.llm.jgpt.model.GPTModel;
 import com.veles.llm.jgpt.training.CheckpointPruner;
@@ -198,336 +199,362 @@ public final class AllBooksTrain {
         DataLoader evalLoader = null;
         boolean sftDialogHoldout = false;
 
-        if (isSftMode()) {
-            double valFracEarly = readValFraction();
-            long valSeedEarly = readValSeed();
-            if (SftCorpus.dialogSplitFromEnv() && valFracEarly > 0d) {
-                evalLoader = new DataLoader(tokenizer, llm.maxSeqLen, llm.batchSize);
-                int windows =
-                        SftCorpus.loadDialogHoldout(
-                                dataLoader, evalLoader, tokenizer, books, valFracEarly, valSeedEarly);
-                log.info("[SFT] окон обучения: {} (~{} батчей/эпоха)", windows, dataLoader.numBatches());
-                if (windows == 0) {
-                    throw new IllegalStateException("Нет SFT-окон — проверьте JSONL и шаблон реплик");
-                }
-                sftDialogHoldout = true;
-                trainLoader = dataLoader;
-                if (evalLoader.numSequences() == 0) {
-                    evalLoader = null;
-                    log.info("[DATA] hold-out по диалогам не создан — полный корпус в train");
+        try {
+            if (isSftMode()) {
+                double valFracEarly = readValFraction();
+                long valSeedEarly = readValSeed();
+                if (SftCorpus.dialogSplitFromEnv() && valFracEarly > 0d) {
+                    evalLoader = new DataLoader(tokenizer, llm.maxSeqLen, llm.batchSize);
+                    int windows =
+                            SftCorpus.loadDialogHoldout(
+                                    dataLoader, evalLoader, tokenizer, books, valFracEarly, valSeedEarly);
+                    log.info("[SFT] окон обучения: {} (~{} батчей/эпоха)", windows, dataLoader.numBatches());
+                    if (windows == 0) {
+                        throw new IllegalStateException("Нет SFT-окон — проверьте JSONL и шаблон реплик");
+                    }
+                    sftDialogHoldout = true;
+                    trainLoader = dataLoader;
+                    if (evalLoader.numSequences() == 0) {
+                        evalLoader = null;
+                        log.info("[DATA] hold-out по диалогам не создан — полный корпус в train");
+                    } else {
+                        log.info(
+                                "[DATA] hold-out validation (диалоги): fraction={}, seed={}, train_windows={}, val_windows={}",
+                                String.format(Locale.ROOT, "%.4f", valFracEarly),
+                                valSeedEarly,
+                                trainLoader.numSequences(),
+                                evalLoader.numSequences());
+                    }
                 } else {
-                    log.info(
-                            "[DATA] hold-out validation (диалоги): fraction={}, seed={}, train_windows={}, val_windows={}",
-                            String.format(Locale.ROOT, "%.4f", valFracEarly),
-                            valSeedEarly,
-                            trainLoader.numSequences(),
-                            evalLoader.numSequences());
+                    int windows = SftCorpus.loadInto(dataLoader, tokenizer, books);
+                    log.info("[SFT] окон обучения: {} (~{} батчей/эпоха)", windows, dataLoader.numBatches());
+                    if (windows == 0) {
+                        throw new IllegalStateException("Нет SFT-окон — проверьте JSONL и шаблон реплик");
+                    }
+                }
+            } else if (!"0".equals(System.getenv("JGPT_TOKEN_CACHE"))) {
+                Path corpus = books.getFirst().toAbsolutePath().getParent();
+                for (Path file : books) {
+                    while (!file.toAbsolutePath().startsWith(corpus)) corpus = corpus.getParent();
+                }
+                PackedTokenCache.Prepared cached = PackedTokenCache.openOrBuild(
+                        root.resolve("data/cache/pretrain"), corpus, books, tokenizer, tokenizerPath,
+                        llm.maxSeqLen, llm.batchSize, readValFraction(), readValSeed());
+                dataLoader.loadTokenCache(cached.train(), cached.tokenBytes());
+                if (cached.valDocs() > 0) {
+                    evalLoader = new DataLoader(tokenizer, llm.maxSeqLen, llm.batchSize);
+                    evalLoader.loadTokenCache(cached.validation(), cached.tokenBytes());
+                }
+                sftDialogHoldout = evalLoader != null || readValFraction() <= 0;
+                log.info("[DATA] disk token cache: train_docs={} val_docs={} train_tokens={} val_tokens={} train_windows={} val_windows={}",
+                        cached.trainDocs(), cached.valDocs(), cached.trainTokens(), cached.valTokens(),
+                        dataLoader.numSequences(), evalLoader == null ? 0 : evalLoader.numSequences());
+                if (dataLoader.numSequences() == 0 && !"1".equals(System.getenv("JGPT_REEVAL"))) {
+                    throw new IllegalStateException("No complete windows in corpus");
                 }
             } else {
-                int windows = SftCorpus.loadInto(dataLoader, tokenizer, books);
-                log.info("[SFT] окон обучения: {} (~{} батчей/эпоха)", windows, dataLoader.numBatches());
-                if (windows == 0) {
-                    throw new IllegalStateException("Нет SFT-окон — проверьте JSONL и шаблон реплик");
-                }
-            }
-        } else {
-            int threads = Math.max(1, Runtime.getRuntime().availableProcessors() - 1);
-            log.info("[DATA] кодирование: {} потоков", threads);
+                int threads = Math.max(1, Runtime.getRuntime().availableProcessors() - 1);
+                log.info("[DATA] кодирование: {} потоков", threads);
 
-            long totalChars = 0;
-            int skipped = 0;
-            int nBooks = books.size();
-            List<int[]> docs = new ArrayList<>(nBooks);
-            // Окно из `threads` задач: раньше submit сразу ждал future.get(), и пул работал в один поток.
-            Deque<Future<int[]>> pending = new ArrayDeque<>(threads);
-            Deque<Path> pendingPaths = new ArrayDeque<>(threads);
+                long totalChars = 0;
+                int skipped = 0;
+                int nBooks = books.size();
+                List<int[]> docs = new ArrayList<>(nBooks);
+                // Окно из `threads` задач: раньше submit сразу ждал future.get(), и пул работал в один поток.
+                Deque<Future<int[]>> pending = new ArrayDeque<>(threads);
+                Deque<Path> pendingPaths = new ArrayDeque<>(threads);
 
-            try (ExecutorService pool = Executors.newFixedThreadPool(threads)) {
-                int submitted = 0;
-                while (submitted < nBooks || !pending.isEmpty()) {
-                    while (submitted < nBooks && pending.size() < threads) {
-                        Path path = books.get(submitted++);
-                        pendingPaths.addLast(path);
-                        pending.addLast(pool.submit((Callable<int[]>) () -> {
-                            String text = readUtf8(path);
-                            return tokenizer.encode(text, true);
-                        }));
-                    }
-                    Future<int[]> future = pending.removeFirst();
-                    Path path = pendingPaths.removeFirst();
-                    int[] tokens;
-                    try {
-                        tokens = future.get();
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw e;
-                    } catch (java.util.concurrent.ExecutionException e) {
-                        if (e.getCause() instanceof Error error) {
-                            throw new IllegalStateException("Failed to encode " + path, error);
+                try (ExecutorService pool = Executors.newFixedThreadPool(threads)) {
+                    int submitted = 0;
+                    while (submitted < nBooks || !pending.isEmpty()) {
+                        while (submitted < nBooks && pending.size() < threads) {
+                            Path path = books.get(submitted++);
+                            pendingPaths.addLast(path);
+                            pending.addLast(pool.submit((Callable<int[]>) () -> {
+                                String text = readUtf8(path);
+                                return tokenizer.encode(text, true);
+                            }));
                         }
-                        log.warn("[DATA] ошибка кодирования {}: {}", path.getFileName(), e.getMessage());
-                        skipped++;
-                        continue;
+                        Future<int[]> future = pending.removeFirst();
+                        Path path = pendingPaths.removeFirst();
+                        int[] tokens;
+                        try {
+                            tokens = future.get();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw e;
+                        } catch (java.util.concurrent.ExecutionException e) {
+                            if (e.getCause() instanceof Error error) {
+                                throw new IllegalStateException("Failed to encode " + path, error);
+                            }
+                            log.warn("[DATA] ошибка кодирования {}: {}", path.getFileName(), e.getMessage());
+                            skipped++;
+                            continue;
+                        }
+                        // <bos>+<eos> без текста — пустой файл, в поток не идёт
+                        if (tokens.length <= 2) {
+                            skipped++;
+                            continue;
+                        }
+                        totalChars += path.toFile().length();
+                        log.debug("[DATA]   {} → {} токенов", path.getFileName(), tokens.length);
+                        docs.add(tokens);
+                        int done = docs.size() + skipped;
+                        if (done % 100_000 == 0 || done == nBooks) {
+                            log.info("[DATA] закодировано {} / {}", String.format("%,d", done), String.format("%,d", nBooks));
+                        }
                     }
-                    // <bos>+<eos> без текста — пустой файл, в поток не идёт
-                    if (tokens.length <= 2) {
-                        skipped++;
-                        continue;
-                    }
-                    totalChars += path.toFile().length();
-                    log.debug("[DATA]   {} → {} токенов", path.getFileName(), tokens.length);
-                    docs.add(tokens);
-                    int done = docs.size() + skipped;
-                    if (done % 100_000 == 0 || done == nBooks) {
-                        log.info("[DATA] закодировано {} / {}", String.format("%,d", done), String.format("%,d", nBooks));
+                }
+                log.info("[DATA] итого: {} символов, {} документов закодировано, {} пропущено (пустые/ошибка)",
+                        String.format("%,d", totalChars), docs.size(), skipped);
+                if (docs.isEmpty()) {
+                    throw new IllegalStateException("Нет документов для обучения в " + books.size() + " файлах");
+                }
+
+                double valFracDocs = readValFraction();
+                long valSeedDocs = readValSeed();
+                DataLoader valPacked = null;
+                if (valFracDocs > 0d) {
+                    valPacked = new DataLoader(tokenizer, llm.maxSeqLen, llm.batchSize);
+                }
+                boolean reeval = "1".equals(System.getenv("JGPT_REEVAL"));
+                PackedDocsStats st =
+                        packDocumentsIntoLoaders(
+                                docs, dataLoader, valPacked, llm.maxSeqLen, valFracDocs, valSeedDocs, reeval);
+                docs.clear();
+                log.info(
+                        "[DATA] упаковка документов через <eos>: train_docs={} val_docs={} train_tokens={} val_tokens={}"
+                                + " (хвост потока < {} токенов теряется один раз, не на документ)",
+                        st.trainDocs,
+                        st.valDocs,
+                        String.format("%,d", st.trainTokens),
+                        String.format("%,d", st.valTokens),
+                        llm.maxSeqLen + 1);
+                int nSeq = dataLoader.numSequences();
+                log.info("[DATA] всего последовательностей: {} (~{} батчей/эпоха)",
+                        nSeq, dataLoader.numBatches());
+                if (nSeq == 0 && !reeval) {
+                    throw new IllegalStateException(
+                            "Нет последовательностей — корпус короче одного окна (нужно >" + llm.maxSeqLen + " токенов)");
+                }
+                if (valPacked != null) {
+                    if (valPacked.numSequences() >= llm.batchSize) {
+                        evalLoader = valPacked;
+                        sftDialogHoldout = true; // hold-out уже сформирован (по документам), общий split ниже не нужен
+                        log.info(
+                                "[DATA] hold-out validation (по документам): fraction={}, seed={}, train_windows={}, val_windows={}",
+                                String.format(Locale.ROOT, "%.4f", valFracDocs),
+                                valSeedDocs,
+                                trainLoader.numSequences(),
+                                evalLoader.numSequences());
+                    } else {
+                        log.info(
+                                "[DATA] hold-out по документам не создан (val_windows={} < batch {}) — eval на train-потоке",
+                                valPacked.numSequences(),
+                                llm.batchSize);
                     }
                 }
             }
-            log.info("[DATA] итого: {} символов, {} документов закодировано, {} пропущено (пустые/ошибка)",
-                    String.format("%,d", totalChars), docs.size(), skipped);
-            if (docs.isEmpty()) {
-                throw new IllegalStateException("Нет документов для обучения в " + books.size() + " файлах");
-            }
 
-            double valFracDocs = readValFraction();
-            long valSeedDocs = readValSeed();
-            DataLoader valPacked = null;
-            if (valFracDocs > 0d) {
-                valPacked = new DataLoader(tokenizer, llm.maxSeqLen, llm.batchSize);
-            }
-            boolean reeval = "1".equals(System.getenv("JGPT_REEVAL"));
-            PackedDocsStats st =
-                    packDocumentsIntoLoaders(
-                            docs, dataLoader, valPacked, llm.maxSeqLen, valFracDocs, valSeedDocs, reeval);
-            docs.clear();
-            log.info(
-                    "[DATA] упаковка документов через <eos>: train_docs={} val_docs={} train_tokens={} val_tokens={}"
-                            + " (хвост потока < {} токенов теряется один раз, не на документ)",
-                    st.trainDocs,
-                    st.valDocs,
-                    String.format("%,d", st.trainTokens),
-                    String.format("%,d", st.valTokens),
-                    llm.maxSeqLen + 1);
-            int nSeq = dataLoader.numSequences();
-            log.info("[DATA] всего последовательностей: {} (~{} батчей/эпоха)",
-                    nSeq, dataLoader.numBatches());
-            if (nSeq == 0 && !reeval) {
-                throw new IllegalStateException(
-                        "Нет последовательностей — корпус короче одного окна (нужно >" + llm.maxSeqLen + " токенов)");
-            }
-            if (valPacked != null) {
-                if (valPacked.numSequences() >= llm.batchSize) {
-                    evalLoader = valPacked;
-                    sftDialogHoldout = true; // hold-out уже сформирован (по документам), общий split ниже не нужен
+            double valFrac = readValFraction();
+            long valSeed = readValSeed();
+            if (sftDialogHoldout) {
+                // train/eval уже заполнены (SFT по диалогам или LM по документам)
+            } else if (valFrac > 0d) {
+                DataLoader.TrainValSplit split = DataLoader.splitTrainValidation(dataLoader, valFrac, valSeed);
+                trainLoader = split.train;
+                evalLoader = split.validation;
+                if (evalLoader != null) {
                     log.info(
-                            "[DATA] hold-out validation (по документам): fraction={}, seed={}, train_windows={}, val_windows={}",
-                            String.format(Locale.ROOT, "%.4f", valFracDocs),
-                            valSeedDocs,
+                            "[DATA] hold-out validation: fraction={}, seed={}, train_windows={}, val_windows={}",
+                            String.format(Locale.ROOT, "%.4f", valFrac),
+                            valSeed,
                             trainLoader.numSequences(),
                             evalLoader.numSequences());
                 } else {
-                    log.info(
-                            "[DATA] hold-out по документам не создан (val_windows={} < batch {}) — eval на train-потоке",
-                            valPacked.numSequences(),
-                            llm.batchSize);
+                    log.info("[DATA] hold-out не создан (мало окон или доля) — полный корпус в train, eval на train-потоке");
                 }
-            }
-        }
-
-        double valFrac = readValFraction();
-        long valSeed = readValSeed();
-        if (sftDialogHoldout) {
-            // train/eval уже заполнены (SFT по диалогам или LM по документам)
-        } else if (valFrac > 0d) {
-            DataLoader.TrainValSplit split = DataLoader.splitTrainValidation(dataLoader, valFrac, valSeed);
-            trainLoader = split.train;
-            evalLoader = split.validation;
-            if (evalLoader != null) {
-                log.info(
-                        "[DATA] hold-out validation: fraction={}, seed={}, train_windows={}, val_windows={}",
-                        String.format(Locale.ROOT, "%.4f", valFrac),
-                        valSeed,
-                        trainLoader.numSequences(),
-                        evalLoader.numSequences());
             } else {
-                log.info("[DATA] hold-out не создан (мало окон или доля) — полный корпус в train, eval на train-потоке");
+                log.info("[DATA] JGPT_VAL_FRACTION не задан — метрики eval на train-потоке (как без hold-out)");
             }
-        } else {
-            log.info("[DATA] JGPT_VAL_FRACTION не задан — метрики eval на train-потоке (как без hold-out)");
-        }
 
-        // --- модель ---
-        boolean gpuResident = LLMConfig.canonicalGpuTrain();
-        GPTModel model = new GPTModel(vocabSize, llm.maxSeqLen, llm.dModel,
-                llm.numHeads, llm.numLayers, llm.dIntermediate, gpuResident);
+            // --- модель ---
+            boolean gpuResident = LLMConfig.canonicalGpuTrain();
+            GPTModel model = new GPTModel(vocabSize, llm.maxSeqLen, llm.dModel,
+                    llm.numHeads, llm.numLayers, llm.dIntermediate, gpuResident);
 
-        // Resume: сначала согласованное поколение gen/ (веса+Adam+scale+позиция из одного снимка, проверка
-        // SHA-256, при повреждении — предыдущее целостное). Если поколений нет — legacy-плоский путь: самый
-        // свежий checkpoint_final/step_N/epoch_N/best по globalStep, веса из парного model_<name>.bin.
-        Optional<GenerationCheckpointStore.Generation> generation =
-                GenerationCheckpointStore.findResume(checkpointsDir);
-        Optional<Path> resumeCkpt;
-        Path weightsToLoad = null;
-        if (generation.isPresent()) {
-            GenerationCheckpointStore.Generation g = generation.get();
-            resumeCkpt = Optional.of(g.checkpointFile());
-            weightsToLoad = g.modelFile();
-            log.info("[CKPT] resume из поколения {} (globalStep={})", g.dir().getFileName(), g.globalStep());
-        } else if (GenerationCheckpointStore.hasPublishedGenerations(checkpointsDir)) {
-            // Поколения опубликованы, но ни одно не целостно. Плоская пара обновляется двумя раздельными
-            // ссылками и может быть рассогласована — не откатываемся к ней молча.
-            throw new IOException(
-                    "[CKPT] опубликованные поколения есть, но ни одно не прошло проверку целостности — "
-                            + "отказ от небезопасного fallback на плоские файлы");
-        } else {
-            resumeCkpt = findResumeCheckpoint(checkpointsDir);
-            if (resumeCkpt.isPresent()) {
-                Path paired = pairedModelWeights(resumeCkpt.get());
-                Path modelFinal = checkpointsDir.resolve("model_final.bin");
-                if (Files.isRegularFile(paired)) {
-                    weightsToLoad = paired;
-                } else if (Files.isRegularFile(modelFinal)) {
-                    log.warn(
-                            "[CKPT] нет парных весов {} для {} — беру model_final.bin (веса и Adam могут быть с разных шагов)",
-                            paired.getFileName(),
-                            resumeCkpt.get().getFileName());
-                    weightsToLoad = modelFinal;
+            // Resume: сначала согласованное поколение gen/ (веса+Adam+scale+позиция из одного снимка, проверка
+            // SHA-256, при повреждении — предыдущее целостное). Если поколений нет — legacy-плоский путь: самый
+            // свежий checkpoint_final/step_N/epoch_N/best по globalStep, веса из парного model_<name>.bin.
+            Optional<GenerationCheckpointStore.Generation> generation =
+                    GenerationCheckpointStore.findResume(checkpointsDir);
+            Optional<Path> resumeCkpt;
+            Path weightsToLoad = null;
+            if (generation.isPresent()) {
+                GenerationCheckpointStore.Generation g = generation.get();
+                resumeCkpt = Optional.of(g.checkpointFile());
+                weightsToLoad = g.modelFile();
+                log.info("[CKPT] resume из поколения {} (globalStep={})", g.dir().getFileName(), g.globalStep());
+            } else if (GenerationCheckpointStore.hasPublishedGenerations(checkpointsDir)) {
+                // Поколения опубликованы, но ни одно не целостно. Плоская пара обновляется двумя раздельными
+                // ссылками и может быть рассогласована — не откатываемся к ней молча.
+                throw new IOException(
+                        "[CKPT] опубликованные поколения есть, но ни одно не прошло проверку целостности — "
+                                + "отказ от небезопасного fallback на плоские файлы");
+            } else {
+                resumeCkpt = findResumeCheckpoint(checkpointsDir);
+                if (resumeCkpt.isPresent()) {
+                    Path paired = pairedModelWeights(resumeCkpt.get());
+                    Path modelFinal = checkpointsDir.resolve("model_final.bin");
+                    if (Files.isRegularFile(paired)) {
+                        weightsToLoad = paired;
+                    } else if (Files.isRegularFile(modelFinal)) {
+                        log.warn(
+                                "[CKPT] нет парных весов {} для {} — беру model_final.bin (веса и Adam могут быть с разных шагов)",
+                                paired.getFileName(),
+                                resumeCkpt.get().getFileName());
+                        weightsToLoad = modelFinal;
+                    } else {
+                        log.error("[CKPT] найден {}, но ни парных весов, ни model_final.bin нет — веса случайные!",
+                                resumeCkpt.get().getFileName());
+                    }
                 } else {
-                    log.error("[CKPT] найден {}, но ни парных весов, ни model_final.bin нет — веса случайные!",
-                            resumeCkpt.get().getFileName());
-                }
-            } else {
-                Path modelFinal = checkpointsDir.resolve("model_final.bin");
-                if (Files.isRegularFile(modelFinal)) {
-                    weightsToLoad = modelFinal;
+                    Path modelFinal = checkpointsDir.resolve("model_final.bin");
+                    if (Files.isRegularFile(modelFinal)) {
+                        weightsToLoad = modelFinal;
+                    }
                 }
             }
-        }
-        if (weightsToLoad != null) {
-            log.info("[CKPT] продолжение: загрузка весов из {}", weightsToLoad.getFileName());
-            model.loadWeights(weightsToLoad.toString());
-        }
-
-        // --- тренировка ---
-        boolean finetune = isFinetuneMode();
-        TrainingConfig trainConfig = llm.toTrainingConfig(checkpointsDir.toString(), vocabSize);
-        LLMTrainer trainer = new LLMTrainer(model, trainConfig, trainLoader, evalLoader);
-
-        if (resumeCkpt.isPresent()) {
-            log.info("[CKPT] загрузка состояния (Adam + globalStep): {}",
-                    resumeCkpt.get().getFileName());
-            trainer.loadCheckpoint(resumeCkpt.get().toString());
-            if (finetune) {
-                log.info("[CKPT] JGPT_FINETUNE=1 — globalStep сброшен в 0 (дообучение с начала эпох)");
-                trainer.resetGlobalStep();
+            if (weightsToLoad != null) {
+                log.info("[CKPT] продолжение: загрузка весов из {}", weightsToLoad.getFileName());
+                model.loadWeights(weightsToLoad.toString());
             }
-            // Сопоставимость best_loss: метод eval/val из manifest поколения (null для legacy → переоценка).
-            String savedEvalSampling = generation.isPresent() ? generation.get().evalSampling() : null;
-            String savedValIdentity = generation.isPresent() ? generation.get().evalValIdentity() : null;
-            // Веса исторического best (shim поколения или legacy model_best.bin) — для сопоставимого baseline.
-            Path bestWeights = checkpointsDir.resolve("model_best.bin");
-            trainer.reevaluateBestBaselineIfStale(savedEvalSampling, savedValIdentity, bestWeights);
-        } else if (finetune) {
-            log.info("[CKPT] JGPT_FINETUNE=1 — чекпоинт не найден, обучение с нуля");
-        }
 
-        if (TensorOpsGPU.isGpuAvailable()) {
-            long usedMb = TensorOpsGPU.getGpuMemoryAllocated() / (1024 * 1024);
-            long totalMb = TensorOpsGPU.getGpuMemoryReserved() / (1024 * 1024);
-            log.info("[VRAM] до старта обучения: занято {} МиБ / {} МиБ (свободно {} МиБ)",
-                    usedMb, totalMb, totalMb - usedMb);
-        }
+            // --- тренировка ---
+            boolean finetune = isFinetuneMode();
+            TrainingConfig trainConfig = llm.toTrainingConfig(checkpointsDir.toString(), vocabSize);
+            LLMTrainer trainer = new LLMTrainer(model, trainConfig, trainLoader, evalLoader);
 
-        // Eval-only: переоценка реальных чекпоинтов на одном val (данные уже подготовлены), без обучения.
-        if ("1".equals(System.getenv("JGPT_REEVAL"))) {
-            String namesEnv = System.getenv("JGPT_REEVAL_NAMES");
-            String[] names =
-                    namesEnv != null && !namesEnv.isBlank()
-                            ? namesEnv.split(",")
-                            : new String[] {"best", "step_17800", "final"};
-            trainer.reevalCheckpoints(checkpointsDir, names);
-            return;
-        }
+            if (resumeCkpt.isPresent()) {
+                log.info("[CKPT] загрузка состояния (Adam + globalStep): {}",
+                        resumeCkpt.get().getFileName());
+                trainer.loadCheckpoint(resumeCkpt.get().toString());
+                if (finetune) {
+                    log.info("[CKPT] JGPT_FINETUNE=1 — globalStep сброшен в 0 (дообучение с начала эпох)");
+                    trainer.resetGlobalStep();
+                }
+                // Сопоставимость best_loss: метод eval/val из manifest поколения (null для legacy → переоценка).
+                String savedEvalSampling = generation.isPresent() ? generation.get().evalSampling() : null;
+                String savedValIdentity = generation.isPresent() ? generation.get().evalValIdentity() : null;
+                // Веса исторического best (shim поколения или legacy model_best.bin) — для сопоставимого baseline.
+                Path bestWeights = checkpointsDir.resolve("model_best.bin");
+                trainer.reevaluateBestBaselineIfStale(savedEvalSampling, savedValIdentity, bestWeights);
+            } else if (finetune) {
+                log.info("[CKPT] JGPT_FINETUNE=1 — чекпоинт не найден, обучение с нуля");
+            }
 
-        AtomicBoolean exitCheckpointDone = new AtomicBoolean();
-        TrainingStopFile.installOsInterrupt(trainer::requestSupervisedStop);
-        log.info(
-                "[STOP] мягкая остановка: создайте файл {} (Windows: .\\scripts\\windows\\jgpt-stop-train.cmd)",
-                TrainingStopFile.resolveFromEnv());
+            if (TensorOpsGPU.isGpuAvailable()) {
+                long usedMb = TensorOpsGPU.getGpuMemoryAllocated() / (1024 * 1024);
+                long totalMb = TensorOpsGPU.getGpuMemoryReserved() / (1024 * 1024);
+                log.info("[VRAM] до старта обучения: занято {} МиБ / {} МиБ (свободно {} МиБ)",
+                        usedMb, totalMb, totalMb - usedMb);
+            }
 
-        // Backup: JVM shutdown (не срабатывает, если Windows убил процесс через «завершить пакет?»).
-        // ВАЖНО: если прогресса нет (OOM при первом шаге), НЕ перезаписываем checkpoint_final.bin
-        // чтобы не затереть эпоху из предыдущего запуска.
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            if (!exitCheckpointDone.compareAndSet(false, true)) {
+            // Eval-only: переоценка реальных чекпоинтов на одном val (данные уже подготовлены), без обучения.
+            if ("1".equals(System.getenv("JGPT_REEVAL"))) {
+                String namesEnv = System.getenv("JGPT_REEVAL_NAMES");
+                String[] names =
+                        namesEnv != null && !namesEnv.isBlank()
+                                ? namesEnv.split(",")
+                                : new String[] {"best", "step_17800", "final"};
+                trainer.reevalCheckpoints(checkpointsDir, names);
                 return;
             }
-            log.info("[SHUTDOWN] Получен сигнал остановки — сохраняем checkpoint...");
-            System.out.println("[SHUTDOWN] Получен сигнал остановки — сохраняем checkpoint...");
-            System.out.flush();
+
+            AtomicBoolean exitCheckpointDone = new AtomicBoolean();
+            TrainingStopFile.installOsInterrupt(trainer::requestSupervisedStop);
+            log.info(
+                    "[STOP] мягкая остановка: создайте файл {} (Windows: .\\scripts\\windows\\jgpt-stop-train.cmd)",
+                    TrainingStopFile.resolveFromEnv());
+
+            // Backup: JVM shutdown (не срабатывает, если Windows убил процесс через «завершить пакет?»).
+            // ВАЖНО: если прогресса нет (OOM при первом шаге), НЕ перезаписываем checkpoint_final.bin
+            // чтобы не затереть эпоху из предыдущего запуска.
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                if (!exitCheckpointDone.compareAndSet(false, true)) {
+                    return;
+                }
+                log.info("[SHUTDOWN] Получен сигнал остановки — сохраняем checkpoint...");
+                System.out.println("[SHUTDOWN] Получен сигнал остановки — сохраняем checkpoint...");
+                System.out.flush();
+                try {
+                    if (trainer.getGlobalStep() > trainer.getShutdownProgressBaselineStep()) {
+                        trainer.saveCheckpoint("final");
+                        trainer.awaitPendingCheckpointWrites();
+                        log.info("[SHUTDOWN] checkpoint сохранён. Возобновление: тот же скрипт без --fresh");
+                        System.out.println("[SHUTDOWN] checkpoint сохранён");
+                        System.out.flush();
+                    } else {
+                        trainer.saveCheckpoint("emergency");
+                        log.warn(
+                                "[SHUTDOWN] Нет прогресса (шаг {} ≤ базы {}) — checkpoint_final.bin НЕ перезаписан. "
+                                        + "Аварийный: checkpoint_emergency.bin",
+                                trainer.getGlobalStep(),
+                                trainer.getShutdownProgressBaselineStep());
+                    }
+                } catch (Exception e) {
+                    log.warn("[SHUTDOWN] Не удалось сохранить checkpoint: {}", e.getMessage());
+                }
+            }, "shutdown-ckpt"));
+
+            if (CheckpointPruner.pruningEnabled()) {
+                try {
+                    int ks = CheckpointPruner.keepStepSnapshots();
+                    if (ks > 0) {
+                        CheckpointPruner.pruneStepTriples(checkpointsDir, ks);
+                    }
+                    int ke = CheckpointPruner.keepEpochSnapshots();
+                    if (ke > 0) {
+                        CheckpointPruner.pruneEpochTriples(checkpointsDir, ke);
+                    }
+                    GenerationCheckpointStore.pruneGenerations(checkpointsDir, ks, ke);
+                } catch (IOException e) {
+                    log.warn("[CKPT] не удалось подчистить старые снимки перед обучением: {}", e.getMessage());
+                }
+            }
+
+            log.info("=".repeat(60));
             try {
-                if (trainer.getGlobalStep() > trainer.getShutdownProgressBaselineStep()) {
+                try {
+                    trainer.train();
+                } catch (TrainingPlanExhaustedException e) {
+                    log.error("[ALL-BOOKS] {}", e.getMessage());
+                    System.exit(2);
+                }
+
+                if (exitCheckpointDone.compareAndSet(false, true)) {
                     trainer.saveCheckpoint("final");
-                    trainer.awaitPendingCheckpointWrites();
-                    log.info("[SHUTDOWN] checkpoint сохранён. Возобновление: тот же скрипт без --fresh");
-                    System.out.println("[SHUTDOWN] checkpoint сохранён");
-                    System.out.flush();
+                }
+                trainer.awaitPendingCheckpointWrites();
+                if (trainer.exitedDueToSupervisorRequest()) {
+                    log.info(
+                            "[SHUTDOWN] checkpoint сохранён. Возобновление: тот же скрипт без --fresh. Лучший eval loss: {}",
+                            String.format("%.4f", trainer.getBestLoss()));
                 } else {
-                    trainer.saveCheckpoint("emergency");
-                    log.warn(
-                            "[SHUTDOWN] Нет прогресса (шаг {} ≤ базы {}) — checkpoint_final.bin НЕ перезаписан. "
-                                    + "Аварийный: checkpoint_emergency.bin",
-                            trainer.getGlobalStep(),
-                            trainer.getShutdownProgressBaselineStep());
+                    log.info("[ALL-BOOKS] обучение завершено. Лучший eval loss: {}",
+                            String.format("%.4f", trainer.getBestLoss()));
                 }
-            } catch (Exception e) {
-                log.warn("[SHUTDOWN] Не удалось сохранить checkpoint: {}", e.getMessage());
-            }
-        }, "shutdown-ckpt"));
-
-        if (CheckpointPruner.pruningEnabled()) {
-            try {
-                int ks = CheckpointPruner.keepStepSnapshots();
-                if (ks > 0) {
-                    CheckpointPruner.pruneStepTriples(checkpointsDir, ks);
+            } finally {
+                if (TensorOpsGPU.isGpuAvailable()) {
+                    TensorOpsGPU.synchronizeStream();
+                    TensorOpsGPU.drainDeferredGpuBuffers();
+                    TensorOpsGPU.cudaTrimDeviceMemoryPoolsBestEffort();
                 }
-                int ke = CheckpointPruner.keepEpochSnapshots();
-                if (ke > 0) {
-                    CheckpointPruner.pruneEpochTriples(checkpointsDir, ke);
-                }
-                GenerationCheckpointStore.pruneGenerations(checkpointsDir, ks, ke);
-            } catch (IOException e) {
-                log.warn("[CKPT] не удалось подчистить старые снимки перед обучением: {}", e.getMessage());
-            }
-        }
-
-        log.info("=".repeat(60));
-        try {
-            try {
-                trainer.train();
-            } catch (TrainingPlanExhaustedException e) {
-                log.error("[ALL-BOOKS] {}", e.getMessage());
-                System.exit(2);
-            }
-
-            if (exitCheckpointDone.compareAndSet(false, true)) {
-                trainer.saveCheckpoint("final");
-            }
-            trainer.awaitPendingCheckpointWrites();
-            if (trainer.exitedDueToSupervisorRequest()) {
-                log.info(
-                        "[SHUTDOWN] checkpoint сохранён. Возобновление: тот же скрипт без --fresh. Лучший eval loss: {}",
-                        String.format("%.4f", trainer.getBestLoss()));
-            } else {
-                log.info("[ALL-BOOKS] обучение завершено. Лучший eval loss: {}",
-                        String.format("%.4f", trainer.getBestLoss()));
             }
         } finally {
-            if (TensorOpsGPU.isGpuAvailable()) {
-                TensorOpsGPU.synchronizeStream();
-                TensorOpsGPU.drainDeferredGpuBuffers();
-                TensorOpsGPU.cudaTrimDeviceMemoryPoolsBestEffort();
-            }
+            trainLoader.close();
+            if (evalLoader != null && evalLoader != trainLoader) evalLoader.close();
+            if (dataLoader != trainLoader && dataLoader != evalLoader) dataLoader.close();
         }
     }
 

@@ -28,14 +28,14 @@ import org.slf4j.LoggerFactory;
  * Батчевые {@link Tensor} и scratch-массивы id переиспользуются (двойная буферизация), чтобы не создавать новые
  * массивы на каждый вызов.
  */
-public final class DataLoader {
+public final class DataLoader implements AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(DataLoader.class);
 
     private final BPETokenizer tokenizer;
     private final int maxSeqLen;
     private final int batchSize;
-    private final List<int[]> sequences;
+    private List<int[]> sequences;
     /**
      * Параллельно {@link #sequences}: цели длины {@code maxSeqLen}, {@code -1} = не считать CE (SFT-маска).
      * {@code null} — обычный LM ({@code target[i] = seq[i+1]}).
@@ -360,7 +360,11 @@ public final class DataLoader {
      * @param logInfo если {@code false} — без INFO (для серии shuffle при resume чекпоинта, см. {@code LLMTrainer}).
      */
     public void shuffle(boolean logInfo) {
-        shufflePaired(sequences, sftTargets, random);
+        if (sequences instanceof MappedTokenSequences mapped) {
+            mapped.shuffle(random);
+        } else {
+            shufflePaired(sequences, sftTargets, random);
+        }
         currentIndex = 0;
         if (logInfo) {
             log.info("Данные перемешаны (новый порядок батчей на эпоху).");
@@ -475,7 +479,12 @@ public final class DataLoader {
 
     /** Очистить последовательности (например перед загрузкой другой книги в тот же loader). */
     public void clear() {
-        sequences.clear();
+        if (sequences instanceof MappedTokenSequences mapped) {
+            mapped.close();
+            sequences = new ArrayList<>();
+        } else {
+            sequences.clear();
+        }
         if (sftTargets != null) {
             sftTargets.clear();
             sftTargets = null;
@@ -486,6 +495,24 @@ public final class DataLoader {
         batchTarget0 = null;
         batchInput1 = null;
         batchTarget1 = null;
+    }
+
+    /** Attach immutable token windows without bringing the corpus into Java heap. */
+    public void loadTokenCache(Path file, int tokenBytes) throws IOException {
+        MappedTokenSequences mapped = new MappedTokenSequences(file, maxSeqLen, tokenBytes);
+        if (maxSequences > 0 && mapped.size() > maxSequences) {
+            MappedTokenSequences limited = mapped.slice(0, maxSequences);
+            mapped.close();
+            mapped = limited;
+        }
+        clear();
+        sequences = mapped;
+    }
+
+    @Override
+    public void close() {
+        // Retain cursor/size for a shutdown checkpoint even after releasing mapped storage.
+        if (sequences instanceof MappedTokenSequences mapped) mapped.close();
     }
 
     /** Для сохранения позиции при eval между батчами обучения. */
@@ -570,6 +597,9 @@ public final class DataLoader {
         if (valFraction <= 0d || valFraction >= 0.5d) {
             return new TrainValSplit(source, null);
         }
+        if (source.sequences instanceof MappedTokenSequences mapped) {
+            return splitMapped(source, mapped, valFraction, seed);
+        }
         List<int[]> all = source.copySequences();
         List<int[]> allTgt = source.copySftTargetsOrNull();
         source.clear();
@@ -616,6 +646,32 @@ public final class DataLoader {
         DataLoader train = fromSequencesTemplate(source, trainSeq, trainTgt);
         DataLoader val = fromSequencesTemplate(source, valSeq, valTgt);
         return new TrainValSplit(train, val);
+    }
+
+    private static TrainValSplit splitMapped(DataLoader source, MappedTokenSequences mapped,
+            double fraction, long seed) {
+        int n = mapped.size();
+        int nVal = 0;
+        if (n >= 2 * source.batchSize) {
+            mapped.shuffle(new Random(seed));
+            nVal = Math.min((int) Math.round(n * fraction), n - source.batchSize);
+            if (nVal < source.batchSize) nVal = 0;
+        }
+        DataLoader train = fromSequencesTemplate(source, List.of(), null);
+        DataLoader val = null;
+        try {
+            train.sequences = mapped.slice(nVal, n);
+            if (nVal > 0) {
+                val = fromSequencesTemplate(source, List.of(), null);
+                val.sequences = mapped.slice(0, nVal);
+            }
+            source.clear();
+            return new TrainValSplit(train, val);
+        } catch (IOException e) {
+            train.close();
+            if (val != null) val.close();
+            throw new java.io.UncheckedIOException(e);
+        }
     }
 
     private static DataLoader fromSequencesTemplate(

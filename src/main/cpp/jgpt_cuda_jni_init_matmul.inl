@@ -1012,3 +1012,17 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_matmulGpuDeviceFfnW1
     float* gate = reinterpret_cast<float*>(static_cast<uintptr_t>(dGate));
     (void) jgpt_cuda_ffn_w1w3_strided_batched_device(x, w1, w3, h1, gate, M, K, N);
 }
+
+JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_registerFp16Weight(
+        JNIEnv* env, jclass clazz, jlong ptr, jlong count) {
+    (void) env; (void) clazz;
+    if (count <= 0) return JNI_FALSE;
+    return jgpt_fp16_weight_register(reinterpret_cast<const float*>(static_cast<uintptr_t>(ptr)),
+            static_cast<size_t>(count)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_refreshFp16Weight(
+        JNIEnv* env, jclass clazz, jlong ptr) {
+    (void) env; (void) clazz;
+    jgpt_fp16_weight_refresh(reinterpret_cast<const float*>(static_cast<uintptr_t>(ptr)));
+}

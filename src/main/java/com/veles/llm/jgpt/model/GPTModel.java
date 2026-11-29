@@ -360,6 +360,10 @@ public final class GPTModel {
             this.decoderLayerGraphDebugCaptureSnapshot = null;
         }
 
+        // Establish mirror pointers before any forward can capture a CUDA graph.
+        if (gpuResident) {
+            gpuTensorByTrainableParameter();
+        }
         log.info(
                 "Модель GPT инициализирована: vocab={}, seq_len={}, d_model={}, heads={}, слоёв={}",
                 vocabSize,
@@ -491,6 +495,19 @@ public final class GPTModel {
             gpuDecoderLayer[i].collectMapping(map);
         }
         gpuResidentHead.collectMapping(lmHead, layerNormFinal, map);
+        // FP32 remains authoritative. Only GEMM matrices need mirrors; embeddings are gathers.
+        boolean mirrorWeights = Boolean.parseBoolean(System.getProperty("jgpt.fp16.weightCache",
+                "1".equals(System.getenv("JGPT_FP16_WEIGHT_CACHE")) ? "true" : "false"));
+        if (mirrorWeights && TensorOpsGPU.useFp16Matmul()) {
+            for (var entry : map.entrySet()) {
+                Tensor host = entry.getKey();
+                if (host != tokenEmbedding.hostWeights() && host != positionEmbedding.hostWeights()
+                        && host.getShape().length == 2
+                        && !TensorOpsGPU.registerFp16Weight(entry.getValue().devicePointer(), host.size())) {
+                    throw new IllegalStateException("Cannot allocate FP16 weight mirror for " + host.size() + " floats");
+                }
+            }
+        }
         cachedGpuParamMap = map;
         cachedGpuParamMapValid = true;
         return map;

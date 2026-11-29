@@ -9,6 +9,56 @@
 #include <library_types.h>
 #include <atomic>
 
+#include <mutex>
+#include <unordered_map>
+
+struct Fp16WeightMirror {
+    __half* data;
+    size_t count;
+};
+static std::mutex weight_mirror_mutex;
+static std::unordered_map<const float*, Fp16WeightMirror> weight_mirrors;
+
+int jgpt_fp16_weight_register(const float* data, size_t count) {
+    std::lock_guard<std::mutex> lock(weight_mirror_mutex);
+    if (weight_mirrors.find(data) != weight_mirrors.end()) return 1;
+    if (data == nullptr || count == 0 || jgpt_alloc_n_elem_overflows(count, sizeof(__half))) return 0;
+    jgpt_cuda_ensure_stream();
+    cudaStreamCaptureStatus capture;
+    if (cudaStreamIsCapturing(kTensorCudaStream, &capture) != cudaSuccess
+            || capture != cudaStreamCaptureStatusNone) return 0;
+    __half* mirror = nullptr;
+    if (cudaMalloc(reinterpret_cast<void**>(&mirror), count * sizeof(__half)) != cudaSuccess) return 0;
+    launch_float_to_half_n(data, mirror, count);
+    weight_mirrors.emplace(data, Fp16WeightMirror{mirror, count});
+    return 1;
+}
+
+void jgpt_fp16_weight_refresh(const float* data) {
+    std::lock_guard<std::mutex> lock(weight_mirror_mutex);
+    auto found = weight_mirrors.find(data);
+    if (found != weight_mirrors.end()) {
+        jgpt_cuda_ensure_stream();
+        launch_float_to_half_n(data, found->second.data, found->second.count);
+    }
+}
+
+void jgpt_fp16_weight_remove(const float* data) {
+    std::lock_guard<std::mutex> lock(weight_mirror_mutex);
+    auto found = weight_mirrors.find(data);
+    if (found != weight_mirrors.end()) {
+        // cudaFree waits for queued consumers, including graph replays.
+        cudaFree(found->second.data);
+        weight_mirrors.erase(found);
+    }
+}
+
+static __half* jgpt_fp16_weight_lookup(const float* data, size_t count) {
+    std::lock_guard<std::mutex> lock(weight_mirror_mutex);
+    auto found = weight_mirrors.find(data);
+    return found != weight_mirrors.end() && count <= found->second.count ? found->second.data : nullptr;
+}
+
 static std::atomic<int> g_device_fp16_gemm{0};
 static thread_local jgpt_cuda_tls::TlsDeviceBlob tl_dev_fp16_Ah;
 static thread_local jgpt_cuda_tls::TlsDeviceBlob tl_dev_fp16_Bh;
@@ -94,8 +144,16 @@ cublasStatus_t jgpt_cublas_device_gemm_rowmajor(
         return CUBLAS_STATUS_ALLOC_FAILED;
     }
     jgpt_cuda_ensure_stream();
-    launch_float_to_half_n(A, Ah, nelemA);
-    launch_float_to_half_n(B, Bh, nelemB);
+    if (__half* mirror = jgpt_fp16_weight_lookup(A, nelemA)) {
+        Ah = mirror;
+    } else {
+        launch_float_to_half_n(A, Ah, nelemA);
+    }
+    if (__half* mirror = jgpt_fp16_weight_lookup(B, nelemB)) {
+        Bh = mirror;
+    } else {
+        launch_float_to_half_n(B, Bh, nelemB);
+    }
     return cublasGemmEx(
             handle,
             opB,
@@ -154,7 +212,11 @@ cublasStatus_t jgpt_cublas_device_gemm_rowmajor_ah(
         return CUBLAS_STATUS_ALLOC_FAILED;
     }
     jgpt_cuda_ensure_stream();
-    launch_float_to_half_n(B, Bh, nelemB);
+    if (__half* mirror = jgpt_fp16_weight_lookup(B, nelemB)) {
+        Bh = mirror;
+    } else {
+        launch_float_to_half_n(B, Bh, nelemB);
+    }
     return cublasGemmEx(
             handle,
             opB,
@@ -229,8 +291,16 @@ cublasStatus_t jgpt_cublas_device_gemm_strided_colmajor(
         return CUBLAS_STATUS_ALLOC_FAILED;
     }
     jgpt_cuda_ensure_stream();
-    launch_float_to_half_n(A, Ah, nelemA);
-    launch_float_to_half_n(B, Bh, nelemB);
+    if (__half* mirror = jgpt_fp16_weight_lookup(A, nelemA)) {
+        Ah = mirror;
+    } else {
+        launch_float_to_half_n(A, Ah, nelemA);
+    }
+    if (__half* mirror = jgpt_fp16_weight_lookup(B, nelemB)) {
+        Bh = mirror;
+    } else {
+        launch_float_to_half_n(B, Bh, nelemB);
+    }
     return cublasGemmStridedBatchedEx(
             handle,
             transa,

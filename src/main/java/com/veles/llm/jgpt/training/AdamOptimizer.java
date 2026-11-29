@@ -315,6 +315,7 @@ public final class AdamOptimizer {
                 invBias1,
                 invBias2,
                 n);
+        TensorOpsGPU.refreshFp16Weight(param.devicePointer());
     }
 
     /**
@@ -392,6 +393,9 @@ public final class AdamOptimizer {
                 decay,
                 invBias1,
                 invBias2);
+        for (GpuTensor param : params) {
+            TensorOpsGPU.refreshFp16Weight(param.devicePointer());
+        }
     }
 
     /**

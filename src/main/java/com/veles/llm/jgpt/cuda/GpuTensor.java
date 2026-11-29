@@ -240,6 +240,7 @@ public final class GpuTensor implements AutoCloseable {
             throw new IllegalArgumentException("src.length must equal tensor size: " + src.length + " != " + size);
         }
         buf.data.copyFrom(src, 0, size);
+        TensorOpsGPU.refreshFp16Weight(buf.data.devicePointer());
     }
 
     public void uploadFrom(float[] src, int srcOff, int len) {
@@ -248,6 +249,7 @@ public final class GpuTensor implements AutoCloseable {
             throw new IllegalArgumentException("upload range invalid");
         }
         buf.data.copyFrom(src, srcOff, len);
+        TensorOpsGPU.refreshFp16Weight(buf.data.devicePointer());
     }
 
     public void downloadTo(float[] dst, int dstOff, int len) {

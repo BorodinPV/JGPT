@@ -18,7 +18,7 @@ import java.util.Locale;
  * GPU-работа на границах замера завершается (synchronizeStream до/после таймера). PERF-фазы не используются —
  * измеряется реальное wall-time.
  *
- * <p>Запуск: {@code mvn exec:java -Dexec.mainClass=...TrainThroughputBenchmark} (args: [workDir] [batch] [steps]).
+ * <p>Запуск: {@code mvn exec:java -Dexec.mainClass=...TrainThroughputBenchmark} (args: [workDir] [batch] [steps] [evalEvery] [saveEvery] [accum] [uint16TokenFile] [memory|mapped]).
  */
 public final class TrainThroughputBenchmark {
 
@@ -44,19 +44,21 @@ public final class TrainThroughputBenchmark {
         System.setProperty("jgpt.decoder.gpu.pipeline", "true");
         GpuPendingGradients.cleanupThreadLocal();
         DataLoader.Batch b = fixedBatch(VOCAB, batch, SEQ);
+        DataLoader input = args.length > 6 ? cacheInput(Path.of(args[6]), batch,
+                args.length > 7 && args[7].equals("memory")) : null;
         long tokensPerStep = (long) batch * SEQ * accum;
 
         // (1) Обычные шаги после прогрева.
         GPTModel m1 = new GPTModel(VOCAB, SEQ, DMODEL, HEADS, LAYERS, DFF, true);
         LLMTrainer t1 = new LLMTrainer(m1, cfg(work.resolve("steady"), batch, accum), loader(batch));
         for (int i = 0; i < 3; i++) {
-            harnessStep(t1, b, accum);
+            harnessStep(t1, b, accum, input);
         }
         TensorOpsGPU.synchronizeStream();
         long peakVramMb = TensorOpsGPU.getGpuMemoryAllocated() / (1024 * 1024);
         long s0 = System.nanoTime();
         for (int i = 0; i < steps; i++) {
-            harnessStep(t1, b, accum);
+            harnessStep(t1, b, accum, input);
         }
         TensorOpsGPU.synchronizeStream();
         long s1 = System.nanoTime();
@@ -66,16 +68,17 @@ public final class TrainThroughputBenchmark {
         t1.optimizer.releaseGpuMomentBuffers();
         GpuPendingGradients.cleanupThreadLocal();
 
+        if (input != null) input.reset();
         // (2) Общая скорость: eval каждые 4 шага, сохранение каждые 6, запись stats каждый шаг.
         GPTModel m2 = new GPTModel(VOCAB, SEQ, DMODEL, HEADS, LAYERS, DFF, true);
         LLMTrainer t2 = new LLMTrainer(m2, cfg(work.resolve("overall"), batch, accum), loader(batch), loader(batch));
         for (int i = 0; i < 3; i++) {
-            harnessStep(t2, b, accum);
+            harnessStep(t2, b, accum, input);
         }
         TensorOpsGPU.synchronizeStream();
         long o0 = System.nanoTime();
         for (int i = 0; i < steps; i++) {
-            harnessStep(t2, b, accum);
+            harnessStep(t2, b, accum, input);
             if (t2.trainingStatsWriter != null) {
                 t2.trainingStatsWriter.onStep(i + 1, 0, 1, 2.4f, 5e-4f, (int) steadyTps);
             }
@@ -94,6 +97,7 @@ public final class TrainThroughputBenchmark {
         m2.closeGpuResidentWeights();
         GpuPendingGradients.cleanupThreadLocal();
 
+        if (input != null) input.close();
         System.out.printf(Locale.ROOT,
                 "геометрия 139M, batch=%d, accum=%d, seq=%d, steps=%d, evalEvery=%d, saveEvery=%d, пик VRAM=%d МиБ%n"
                         + "обычные шаги (после прогрева): %.2f с, %.0f ток/с, %.3f с/шаг%n"
@@ -105,15 +109,37 @@ public final class TrainThroughputBenchmark {
                 100.0 * (overallSec - steadySec) / overallSec, (overallSec - steadySec) / steps);
     }
 
-    private static void harnessStep(LLMTrainer t, DataLoader.Batch b, int accum) throws Exception {
+    private static void harnessStep(LLMTrainer t, DataLoader.Batch b, int accum, DataLoader input) throws Exception {
         GpuPendingGradients.cleanupThreadLocal();
         float sum = 0f;
         LLMTrainer.TestMicrobatchResult last = null;
         for (int m = 0; m < accum; m++) {
-            last = t.testHarnessForwardCeBackward(b, m == 0);
+            DataLoader.Batch microbatch = b;
+            if (input != null) {
+                if (!input.hasMore()) input.reset();
+                microbatch = input.nextBatch();
+            }
+            last = t.testHarnessForwardCeBackward(microbatch, m == 0);
             sum += last.ceLoss;
         }
         t.testHarnessClipAndOptimizerStep(last.logits, sum / accum, 1f);
+    }
+
+    /** Optional real uint16 token file; compare mmap against the same prefix held in RAM. */
+    private static DataLoader cacheInput(Path file, int batch, boolean memory) throws Exception {
+        DataLoader source = loader(batch);
+        source.clear();
+        if (!memory) {
+            source.loadTokenCache(file, 2);
+        } else {
+            int windows = (int) Math.min(4096, (Files.size(file) / 2 - 1) / SEQ);
+            int[] tokens = new int[windows * SEQ + 1];
+            try (var in = new java.io.DataInputStream(new java.io.BufferedInputStream(Files.newInputStream(file)))) {
+                for (int i = 0; i < tokens.length; i++) tokens[i] = in.readUnsignedShort();
+            }
+            source.loadTokens(tokens);
+        }
+        return source;
     }
 
     private static TrainingConfig cfg(Path dir, int batch, int accum) {

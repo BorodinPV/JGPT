@@ -76,7 +76,7 @@
 
 | Пресет | Идея | Когда |
 |--------|------|-------|
-| `00-max-throughput` | batch=2, максимальный throughput | Первая попытка |
+| `00-max-throughput` | batch=4, CUDA Graph=0 | Первая попытка |
 | `01-aggressive` | batch=1, агрессивный FP16 | Старт по умолчанию |
 | `02-stable` | Мягче FP16, меньше кандидатов CE | При overflow-проблемах |
 | `03-recovery` | batch=1, осторожный | При OOM / плато |
@@ -110,6 +110,15 @@ JGPT_FINETUNE=1 ./scripts/linux/jgpt-smart.sh
 
 ---
 
+## Linux 12L-768
+
+```bash
+./scripts/linux/jgpt-train-12L-768.sh --no-build
+./scripts/linux/jgpt-gui.sh
+```
+
+`--no-build` требует готовой Linux CUDA-библиотеки из текущих исходников. Launcher поддерживает `--data-dir` и `--check`. Дисковый кэш включён по умолчанию; Java heap ограничен 8 ГиБ через Linux launcher. Первый запуск кодирует корпус, следующие проверяют и открывают кэш. Настройки и resume описаны в [руководстве](training/README.md).
+
 ## Остановка и продолжение
 
 **Остановить (Windows):**
@@ -119,9 +128,9 @@ JGPT_FINETUNE=1 ./scripts/linux/jgpt-smart.sh
 ```
 Или кнопка «Стоп (мягко)» в GUI. **Ctrl+C в PowerShell убивает java без чекпоинта** — потеряете шаги после последнего `checkpoint_step_N` (каждые `JGPT_SAVE_EVERY_STEPS`, в wide-пресетах 200).
 
-**Остановить (Linux):** Ctrl+C / SIGTERM — shutdown hook в `LLMTrainer` сохраняет `checkpoint_final.bin`.
+**Остановить (Linux):** Ctrl+C / SIGTERM — shutdown hook в `AllBooksTrain` сохраняет `checkpoint_final.bin`.
 
-**Продолжить:** тот же скрипт без флагов. Тренер выбирает чекпоинт с наибольшим `globalStep` среди `final / step_N / epoch_N / best`, поэтому resume работает и после жёсткого обрыва.
+**Продолжить** тем же скриптом. Новый resume проверяет SHA-256 и выбирает целое поколение с максимальным globalStep из `gen/`. Legacy-пары используются, только если поколений нет. Полная семантика сохранения описана в [руководстве](training/README.md#resume-чекпоинты-и-остановка).
 
 ```powershell
 .\scripts\windows\jgpt-train-28L-wide-sft.cmd --no-build
@@ -220,20 +229,20 @@ python -m http.server 8765   # → http://localhost:8765/docs/dashboard.html
 |------------|----------|
 | `JGPT_TRAIN_LOSS_MODE` | `full` (по умолчанию для wide) или `sampled` (старые пресеты; `JGPT_SAMPLED_CE_CANDIDATES` читается только в этом режиме) |
 | `JGPT_BATCH_SIZE`, `JGPT_ACCUMULATION_STEPS` | Микробатч × накопление = эффективный батч |
-| `JGPT_DROPOUT` | Residual + embedding dropout на GPU-пути (0 = выкл., по умолчанию выкл.) |
+| `JGPT_DROPOUT` | Residual + embedding dropout; 0 выключает, дефолт LLMConfig.toTrainingConfig — 0.1 |
 | `JGPT_SAVE_EVERY_STEPS`, `JGPT_EVAL_EVERY_STEPS` | Частота `checkpoint_step_N` и eval (wide: 200 / 100) |
 | `JGPT_INTERACTIVE_EVERY` | Генерация сэмпла каждые N шагов. **Держите 0**: каждый сэмпл делит FP16 loss scale на 64, и он уходит в 1 |
 | `JGPT_FP16_DYNAMIC_INITIAL`, `JGPT_FP16_DYNAMIC_MAX`, `JGPT_FP16_DYNAMIC_GROWTH_INTERVAL` | Динамический loss scale |
 | `JGPT_VAL_FRACTION` | Доля hold-out (по документам / диалогам) |
 | `JGPT_DECODER_LAYER_CUDA_GRAPH` | CUDA graph на декодер-слой (1/0); с dropout: seed в device-буфере, не аргумент кернела |
-| `JGPT_ACTIVATION_CHECKPOINT` | `1` — в backward слой пересчитывается из сохранённого входа (один полный кэш вместо кэша на каждый слой). 12L-768 включён; батч сам не растёт |
+| `JGPT_ACTIVATION_CHECKPOINT` | `1` — в backward слой пересчитывается из сохранённого входа (один полный кэш вместо кэша на каждый слой). В 12L-768 pretrain/SFT задано 0; батч автоматически не увеличивается |
 | `JGPT_FINETUNE` | `1` = сброс шага/LR/эпохи/best при загрузке чекпоинта (то же, что `--restart-plan`) |
 
 ---
 
 ## Dropout и weight decay
 
-Включаются пресетом (`JGPT_DROPOUT=0.1` в `28L-wide-*.env`); без переменной dropout выключен.
+Дефолт `LLMConfig.toTrainingConfig` — 0.1; `JGPT_DROPOUT=0` выключает dropout. 12L-768 pretrain и большинство его SFT-пресетов, а также 28L-wide задают 0.1 явно. Пресет `12L-768-sft-core.env` задаёт 0.
 
 | Где | Реализация |
 |-----|------------|

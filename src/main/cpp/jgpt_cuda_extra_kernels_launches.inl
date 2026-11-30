@@ -2027,7 +2027,7 @@ static bool attn_fwd_run_core(
 //  cuDNN fused SDPA uses runtime d_head (see flash_attn_fwd_run).
 // ============================================================
 
-// FlashAttention tile sizes (configurable via JGPT_FA_TILE_SIZE env var, default 144)
+// FlashAttention tile sizes (configured by CMake from JGPT_FA_TILE_SIZE, default 128)
 // Valid values: 64, 96, 128, 144, 160, 192, 208 (limited by shared memory)
 static constexpr int kFaDh = 16;    // WMMA/FP32 fallback; cuDNN SDPA uses runtime d_head
 #ifndef JGPT_FA_TILE_SIZE

@@ -96,8 +96,8 @@ JGPT_FA_TILE_SIZE=128 cmake ..
 **Ответ:** Windows — `jgpt-stop-train.cmd` или «Стоп» в GUI; Ctrl+C убивает java без чекпоинта. Linux — Ctrl+C работает через shutdown hook.
 
 ### Q: How to resume training? / Как возобновить обучение?
-**A:** Run the same launcher again with no flags. The trainer loads the checkpoint with the largest `globalStep` among `checkpoint_final / step_N / epoch_N / best` (plus its paired `model_*.bin`), so resume also works after a hard kill — you lose at most `JGPT_SAVE_EVERY_STEPS` steps. `--restart-plan` keeps weights + Adam but resets step / LR schedule / epoch / best (use once after changing data or preset). `--fresh` archives the checkpoint dir and starts over.  
-**Ответ:** Тот же скрипт без флагов — подхватит самый свежий чекпоинт из `final / step_N / epoch_N / best`; после жёсткого обрыва теряется не больше `JGPT_SAVE_EVERY_STEPS` шагов. `--restart-plan` — веса и Adam остаются, шаг/LR/эпоха/best с нуля. `--fresh` — архив и с нуля.
+**A:** Run the same launcher again. Resume verifies generation sizes and SHA-256, then selects the largest `globalStep`. If published generations exist but none are intact, it fails; legacy flat pairs are used only when no generations exist. Windows wide launchers support `--restart-plan` and `--fresh`; check each launcher's help for available flags.
+**Ответ:** Повторите запуск. Resume проверяет размеры и SHA-256 и выбирает целое поколение с максимальным шагом. Если все опубликованные поколения повреждены, загрузка завершится ошибкой; плоские пары используются только при отсутствии поколений. Флаги `--restart-plan` и `--fresh` поддерживаются Windows wide-launcher; доступность проверяйте в справке конкретного скрипта.
 
 ### Q: The pretrain model writes wiki-style nonsense in chat / Претрейн в чате пишет вики-бред
 **A:** Expected. The pretrain corpus is ruwiki + a few classics; the model learned to continue text, not to answer. Test it with the chat template off. Format comes from SFT. For 12L-768 load `checkpoints/wide_12L_768_sft_wide/model_best.bin` with the user/assistant template on. A 139M model still answers off-topic; that is the size, not a broken checkpoint.  
@@ -112,7 +112,7 @@ JGPT_FA_TILE_SIZE=128 cmake ..
 |--------|----------------------|-------|------------|
 | 00-max-throughput | Maximum speed / Максимальная скорость | 4 | Off (OOM risk / риск OOM) |
 | 01-aggressive | Default start / Старт по умолчанию | 1 | On |
-| 02-stable | Stable training / Стабильное обучение | 2 | On |
+| 02-stable | Stable training / Стабильное обучение | 2 | Off |
 | 03-recovery | After OOM / После OOM | 1 | Off |
 | 04-minimal | Last resort / Последний вариант | 1 | Off |
 
@@ -120,12 +120,10 @@ JGPT_FA_TILE_SIZE=128 cmake ..
 **A:** Tile size is compile-time constant. Rebuild with:  
 **Ответ:** Размер плитки - константа времени компиляции. Пересоберите с:
 ```bash
-cd build
-JGPT_FA_TILE_SIZE=128 cmake ../src/main/cpp
-cmake --build .
+JGPT_FA_TILE_SIZE=128 bash scripts/linux/build-cuda.sh
 ```
 
-Valid values / Допустимые значения: 64, 96, 128, 144 (A100+), 160 (A100+), 192 (H100+)
+Valid values / Допустимые значения: 64, 96, 128, 144, 160, 192, 208. Доступность зависит от shared memory конкретной GPU и ядра.
 
 ---
 

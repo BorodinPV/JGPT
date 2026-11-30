@@ -5,7 +5,7 @@
 '   $jar  = "$env:USERPROFILE\.plantuml\plantuml.jar"
 '   & $java -jar $jar -tpng docs\data-flow-37L-sft.puml
 
-title JGPT 37L SFT — поток данных\n37 слоёв · vocab 16k · seq 2048 · JSONL
+title JGPT legacy 37L SFT — поток данных\n37 слоёв · vocab 16k · seq 2048 · JSONL
 !pragma layout smetana
 
 skinparam shadowing false
@@ -15,6 +15,12 @@ skinparam ArrowFontSize 11
 skinparam RectangleFontSize 12
 skinparam PackageFontSize 13
 left to right direction
+
+note as LEGACY
+Legacy sampled-CE preset. Current 12L-768 / 28L-wide use full CE.
+37L env does not set SFT_PACK=one or SFT_SPLIT=dialog;
+window packing and window-level split apply by default.
+end note
 
 package "Вход" as IN {
   rectangle "data/sft/raw/**/*.jsonl\nдиалоги instruction/chat" as JSONL
@@ -44,13 +50,14 @@ package "GPU / JNI" as GPU {
 
 package "Выход" as OUT {
   folder "checkpoints/sft_37L_16k_2048/" as CKDIR {
-    rectangle "checkpoint_final.bin\nшаг, Adam, позиция loader" as CKPT
+    rectangle "gen/<tag>.g<seq>/\nmanifest + согласованная пара\nплоские имена — hardlink-shim" as GEN
+    rectangle "checkpoint_<tag>.bin\nv5: шаг, Adam, позиция loader\nfinal / best / step_N / epoch_N" as CKPT
     rectangle "model_best.bin\nвеса для чата" as BEST
     rectangle "model_final.bin" as FINAL
   }
   rectangle "training_sft_37L.log" as LOG
   rectangle "state/stats.json" as STATS
-  rectangle "docs/dashboard.html" as DASH
+  rectangle "docs/dashboard.html\nlegacy" as DASH
   rectangle "InferChat\n--layers 37 --seq-len 2048" as CHAT
 }
 

@@ -36,13 +36,15 @@ mvn test
 
 Launcher map: [scripts/README.md](scripts/README.md).
 
+Surefire уже передаёт `-Djgpt.allow.no.gpu=true`. При других способах запуска без CUDA используйте `mvn test -Djgpt.allow.no.gpu=true` или `JGPT_ALLOW_NO_GPU=1`. GPU-тесты могут быть пропущены по assumptions; для проверки CUDA сначала соберите native-библиотеки. Surefire использует `target/test-workdir`, поэтому runtime-файлы тестов изолированы от `state/` проекта.
+
+`JGPT_FA_TILE_SIZE` читается при конфигурации CMake. Для изменения плитки нужно повторить native-сборку.
+
 ### Build with custom FlashAttention tile size / Сборка с кастомным размером плитки FlashAttention
 ```bash
 # For GPUs with limited shared memory (RTX 3080)
 # Для GPU с ограниченной shared memory (RTX 3080)
-cd build
-JGPT_FA_TILE_SIZE=128 cmake ..
-cmake --build .
+JGPT_FA_TILE_SIZE=128 bash scripts/linux/build-cuda.sh
 ```
 
 ---

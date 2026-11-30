@@ -8,6 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Reliability and Linux training updates
+
+- Consistent checkpoint generations with SHA-256 manifests, synchronous streaming saves, recovery fallback and bounded best/final retention (`8b17925`). Tokenizer and v5 checkpoint compatibility are preserved.
+- Reusable full-vocab backward workspace and isolated test working directories (`8b17925`).
+- Configurable sample/full/legacy64 eval, loss-only CE, wall-time benchmarks and best-loss comparability on resume (`8b981a2`, `c8a3202`).
+- Half-input GEMM avoids backward activation round trips (`8726b4d`).
+- Content-addressed uint16/uint32 token cache, mapped batches, Linux 12L-768 heap limit and opt-in FP16 weight mirrors (`28c4685`).
+- Documentation defaults and preset descriptions synchronized with current code. Historical benchmark values remain labelled as historical measurements.
+
+
 ### Added / Добавлено
 - GUI chat keeps the model's line breaks and spaces (selectable monospace bubble) and each reply has a Copy button.
   - Чат GUI больше не схлопывает пробелы и переносы; ответ можно выделить и скопировать.
@@ -28,7 +38,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - JavaFX desktop GUI (`scripts/windows/jgpt-gui.cmd`, package `com.veles.llm.jgpt.gui`): start/stop training, live loss/perplexity charts from `state/stats.json`, filtered log tail, checkpoint browser, in-process chat with any `model_*.bin`. Replaces the python-served `docs/dashboard.html` (kept, still works).
   - Десктопный GUI на JavaFX: обучение, графики, лог, чекпоинты, чат. Старый HTML-дашборд сохранён.
-- GPU dropout on residual branches and embeddings (`JGPT_DROPOUT`, off by default): deterministic per-step/per-layer masks, no mask storage; `stepSeed` lives in a device buffer so decoder CUDA Graph can replay with a fresh mask.
+- GPU dropout on residual branches and embeddings (`JGPT_DROPOUT`, LLMConfig training default 0.1; explicit 0 disables it): deterministic per-step/per-layer masks, no mask storage; `stepSeed` lives in a device buffer so decoder CUDA Graph can replay with a fresh mask.
   - GPU dropout (residual + embedding); seed шага в VRAM — CUDA Graph не запекает маску.
 - Fused SwiGLU backward and RMSNorm+residual in one kernel; Q/K/V input grads accumulate with GEMM beta=1 (fewer full-plane round trips).
   - Backward SwiGLU и RMSNorm+residual в одном кернеле; градиенты входа Q/K/V складываются через beta=1.
@@ -49,8 +59,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   - Wide-пресеты учатся полным CE: корректнее и вдвое быстрее sampled.
 - Pretrain packs documents into one stream via `<eos>` (short docs and tails are no longer dropped) and splits train/val by document instead of by window.
   - Претрейн упаковывает документы через `<eos>`, val — по документам.
-- Checkpoints: format v5 stores the FP16 loss-scaler state; all checkpoint/model/tokenizer writes are atomic (`.tmp` + rename); resume picks the newest of `final / step_N / epoch_N / best` by `globalStep` and loads the paired `model_*.bin`; pending writes are awaited on exit.
-  - Чекпоинты v5, атомарная запись, resume по самому свежему шагу.
+- Checkpoints: format v5 stores the FP16 loss-scaler state; checkpoint/model/tokenizer files are now published as consistent generations with SHA-256 verification; resume selects the newest intact generation by `globalStep`, with flat-pair fallback only when generations are absent.
+  - Чекпоинты v5, согласованные поколения, resume по самому свежему целому поколению.
 - AdamW weight decay applies only to rank ≥ 2 tensors (no decay on RMSNorm gains / 1-D params).
   - Weight decay только на матрицы.
 - SFT preset no longer generates samples mid-run (`JGPT_INTERACTIVE_EVERY=0`): each sample divided the FP16 loss scale by 64 and drove it to 1.

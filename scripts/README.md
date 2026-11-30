@@ -11,6 +11,10 @@ Launchers are split by OS. Shared helpers (Python) stay in this directory.
 | `windows/jgpt-train-12L-768-sft-facts.ps1` | Windows | Second-stage factual SFT (`env/12L-768-sft-facts.env`, `data/sft/facts`); seeds `wide_12L_768_sft/model_best.bin` into `checkpoints/wide_12L_768_sft_facts` |
 | `windows/jgpt-train-12L-768-sft-core.ps1` | Windows | Third stage (`env/12L-768-sft-core.env`, `data/sft/core`): facts without bare yes/no, probe questions repeated 24×. Seeds `wide_12L_768_sft_facts/model_best.bin` into `checkpoints/wide_12L_768_sft_core` |
 | `windows/jgpt-train-12L-768-sft-wide.ps1` | Windows | Wider SFT (`env/12L-768-sft-wide.env`, `data/sft/wide`, ~35k dialogs including 2500 grandmaster explanations). Seeds chat `wide_12L_768_sft/model_best.bin` into `checkpoints/wide_12L_768_sft_wide`. Chat from that dir's `model_best.bin` |
+| `linux/jgpt-train-12L-768.sh` | Linux | 12L-768 pretrain, token cache, heap 8 GiB; `--data-dir`, `--check`, `--no-build` |
+| `linux/jgpt-gui.sh` | Linux | JavaFX monitoring and chat using compiled classes |
+| `linux/jgpt-reeval.sh` | Linux | Checkpoint evaluation with legacy64/sample/full; incremental JSONL |
+| `prepare-ru-wiki.py` | Python | Verify Parquet SHA-256 and export each article as UTF-8 TXT |
 | `linux/jgpt-train-28L-wide.sh` | Linux | Wide 28L pretrain (`env/28L-wide-pretrain.env`: full CE, `<eos>`-packed docs, doc-level val, dropout 0.1) |
 | `linux/jgpt-train-28L-wide-sft.sh` | Linux | SFT after 28L-wide (`env/28L-wide-sft.env`, data `data/sft/clean`) |
 | `windows/jgpt-train-28L-wide.ps1` | Windows | Same pretrain (`windows/jgpt-train-28L-wide.cmd`); flags `--no-build`, `--fresh`, `--restart-plan` |

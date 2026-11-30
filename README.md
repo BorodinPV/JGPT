@@ -23,10 +23,12 @@ GPT-модель (decoder-only transformer) с **полным обучением
 ```
 
 - **Остановка** — только `.\scripts\windows\jgpt-stop-train.cmd` (файл `state\STOP`, тренер допишет `checkpoint_final.bin`). Ctrl+C на Windows убивает java без чекпоинта.
-- **Resume** — тот же скрипт без флагов: подхватит самый свежий из `checkpoint_final / step_N / epoch_N / best` по `globalStep`. `--fresh` — архив каталога и с нуля; `--restart-plan` — веса + Adam из чекпоинта, но шаг/LR/эпоха/best с нуля (после смены данных или пресета).
+- **Resume** — тот же скрипт без флагов: выберет проверенное поколение из `gen/` с наибольшим `globalStep`; плоские пары используются только при отсутствии поколений. `--fresh` — архив каталога и с нуля; `--restart-plan` — веса + Adam из чекпоинта, но шаг/LR/эпоха/best с нуля (после смены данных или пресета).
 - **GUI** — `.\scripts\windows\jgpt-gui.cmd`: старт/стоп обучения, живые графики loss/perplexity, лог с фильтрами, каталог чекпоинтов и чат с любой моделью. JavaFX из Liberica Full JDK, ничего ставить не нужно.
 
-Linux: `./scripts/linux/jgpt-train-28L-wide.sh`, `./scripts/linux/jgpt-train-28L-wide-sft.sh`.
+Linux 12L-768 pretrain запускается через `./scripts/linux/jgpt-train-12L-768.sh`; готовую CUDA-библиотеку можно использовать с `--no-build`. Мониторинг и чат доступны через `./scripts/linux/jgpt-gui.sh`. Для 28L-wide есть `./scripts/linux/jgpt-train-28L-wide.sh` и `./scripts/linux/jgpt-train-28L-wide-sft.sh`.
+
+В LM-предтрене по умолчанию используется дисковый кэш токенов в `data/cache/pretrain`. Linux launcher 12L-768 задаёт `-Xmx8g`; `JGPT_LINUX_JAVA_MEM` переопределяет этот лимит. Подробности кэша, eval и resume приведены в [руководстве](docs/training/README.md).
 
 **37L SFT ~100M** (JSONL из `data/sft/raw`, sampled CE — старый путь):
 
@@ -57,7 +59,7 @@ Linux: `./scripts/linux/jgpt-train-28L-wide.sh`, `./scripts/linux/jgpt-train-28L
 | FFN | SwiGLU (d_intermediate = 3072) | SwiGLU (2048) | SwiGLU (1536) |
 | Контекст | 1024 токена | 1024 | 1024 |
 | Токенизация | BPE 16k, без lowercasing, `<user>`/`<assistant>` | то же | BPE 8k |
-| Позиции | RoPE | RoPE | RoPE |
+| Позиции | Обучаемые абсолютные embedding + RoPE | то же | то же |
 | Нормализация | RMSNorm | RMSNorm | RMSNorm |
 | Loss | полный CE по словарю (`JGPT_TRAIN_LOSS_MODE=full`) | то же | по пресету |
 | Регуляризация | dropout 0.1 (residual + embedding), AdamW weight decay только на матрицы | то же | — |
@@ -74,14 +76,14 @@ Linux: `./scripts/linux/jgpt-train-28L-wide.sh`, `./scripts/linux/jgpt-train-28L
 - **Fused-операции** — RMSNorm + FFN, RMSNorm + LM head via cuBLAS
 - **Полный GPU-цикл** — forward, backward, optimiser — всё на VRAM (канонический путь при CUDA; отдельные `JGPT_*` GPU-флаги больше не нужны)
 - **Decoder pipeline** — слой-за-слоем без D2H
-- **GPU dropout** — детерминированные маски по seed шага/слоя, без хранения масок; при dropout CUDA Graph на слои отключается
-- **Атомарные чекпоинты** — запись во `.tmp` + rename; формат v5 хранит Adam, позицию в эпохе и состояние FP16 loss-scaler
+- **GPU dropout** — детерминированные маски по seed шага/слоя, без хранения масок; seed шага хранится в стабильном device-буфере, что позволяет replay CUDA Graph с новой маской
+- **Согласованные чекпоинты** — поколения в `gen/`, manifest с SHA-256 и атомарная публикация каталога; checkpoint v5 хранит Adam, позицию и FP16 scaler, веса хранятся в парном model-файле
 
 ---
 
 ## 📊 Производительность
 
-**RTX 3080 (10 GB VRAM)**
+**Исторические замеры RTX 3080 (10 GB VRAM).** Скорость зависит от сборки, power limit и режима измерения; wall-time следует измерять отдельно от суммы PERF-фаз.
 
 | Режим | Tokens/sec (порядок) |
 |-------|----------------------|
@@ -150,10 +152,12 @@ GPT model (decoder-only transformer) with **full GPU training** via JNI + CUDA/c
 ```
 
 - **Stop** only via `.\scripts\windows\jgpt-stop-train.cmd` (creates `state\STOP`; the trainer writes `checkpoint_final.bin` and exits). Ctrl+C on Windows kills java without a checkpoint.
-- **Resume** — same script, no flags: picks the newest of `checkpoint_final / step_N / epoch_N / best` by `globalStep`. `--fresh` archives the checkpoint dir and starts over; `--restart-plan` keeps weights + Adam but resets step/LR/epoch/best (after changing data or preset).
+- **Resume** — same script, no flags: selects the verified generation under `gen/` with the largest `globalStep`; flat pairs are used only when no generations exist. `--fresh` archives the checkpoint dir and starts over; `--restart-plan` keeps weights + Adam but resets step/LR/epoch/best (after changing data or preset).
 - **GUI** — `.\scripts\windows\jgpt-gui.cmd`: start/stop training, live loss/perplexity charts, filtered log tail, checkpoint browser and chat with any model. JavaFX ships with Liberica Full JDK, nothing to install.
 
-Linux: `./scripts/linux/jgpt-train-28L-wide.sh`, `./scripts/linux/jgpt-train-28L-wide-sft.sh`.
+Linux 12L-768 pretrain uses `./scripts/linux/jgpt-train-12L-768.sh`; add `--no-build` to reuse CUDA binaries. Monitoring and chat use `./scripts/linux/jgpt-gui.sh`. The 28L launchers remain available.
+
+LM pretraining caches tokens under `data/cache/pretrain`. The Linux 12L-768 launcher uses `-Xmx8g`, overridable with `JGPT_LINUX_JAVA_MEM`. See the [training guide](docs/training/README.md) for cache, eval and resume semantics.
 
 **37L SFT ~100M** (JSONL from `data/sft/raw`, sampled CE — legacy path):
 
@@ -184,7 +188,7 @@ Place `.txt` files in `data/books/`. Script map: [scripts/README.md](scripts/REA
 | FFN | SwiGLU (d_intermediate = 3072) | SwiGLU (2048) | SwiGLU (1536) |
 | Context | 1024 tokens | 1024 | 1024 |
 | Tokenization | BPE 16k, no lowercasing, `<user>`/`<assistant>` | same | BPE 8k |
-| Positions | RoPE | RoPE | RoPE |
+| Positions | Learned absolute embeddings + RoPE | same | same |
 | Normalization | RMSNorm | RMSNorm | RMSNorm |
 | Loss | full-vocab CE (`JGPT_TRAIN_LOSS_MODE=full`) | same | per preset |
 | Regularization | dropout 0.1 (residual + embedding), AdamW weight decay on matrices only | same | — |
@@ -201,14 +205,14 @@ Geometry presets live in `env/*.env`; `JGPT_MAX_SEQ_LEN` / `JGPT_PRESET_NUM_LAYE
 - **Fused operations** — RMSNorm + FFN, RMSNorm + LM head via cuBLAS
 - **Full GPU cycle** — forward, backward, optimiser — all in VRAM (canonical path when CUDA is available; separate `JGPT_*` GPU flags are no longer required)
 - **Decoder pipeline** — layer-by-layer without D2H
-- **GPU dropout** — deterministic masks from a per-step/per-layer seed, no mask storage; decoder-layer CUDA Graph is disabled while dropout is active
-- **Atomic checkpoints** — write to `.tmp` + rename; format v5 carries Adam, epoch position and the FP16 loss-scaler state
+- **GPU dropout** — deterministic masks from a per-step/per-layer seed, no mask storage; the step seed lives in a stable device buffer so CUDA Graph replay uses the current mask
+- **Consistent checkpoints** — generation directories under `gen/`, SHA-256 manifests and atomic directory publication; v5 stores Adam, position and FP16 scaler, with weights in the paired model file
 
 ---
 
 ## 📊 Performance
 
-**RTX 3080 (10 GB VRAM)**
+**Historical RTX 3080 measurements (10 GB VRAM).** Throughput depends on build, power limit and measurement method; measure wall time separately from PERF phase totals.
 
 | Mode | Tokens/sec (ballpark) |
 |------|----------------------|

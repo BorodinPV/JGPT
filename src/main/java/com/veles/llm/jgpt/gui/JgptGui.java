@@ -20,6 +20,7 @@ public final class JgptGui extends Application {
     private TrainingTab trainingTab;
     private LogTab logTab;
     private ChatEngine chatEngine;
+    private SpeechTab speechTab;
 
     public static void main(String[] args) {
         launch(args);
@@ -38,6 +39,7 @@ public final class JgptGui extends Application {
                 .orElse(runs.isEmpty() ? null : runs.get(0));
         logTab = new LogTab(runs, initialLog);
         ChatTab chatTab = new ChatTab(paths, catalog, chatEngine);
+        speechTab = new SpeechTab(paths);
         TabPane tabs = new TabPane();
         CheckpointsTab ckptTab = new CheckpointsTab(paths, catalog, entry -> {
             tabs.getSelectionModel().select(3);
@@ -48,7 +50,8 @@ public final class JgptGui extends Application {
                 tab("Обучение", trainingTab),
                 tab("Лог", logTab),
                 tab("Чекпоинты", ckptTab),
-                tab("Чат", chatTab));
+                tab("Чат", chatTab),
+                tab("Синтез речи", speechTab));
         tabs.setTabClosingPolicy(TabPane.TabClosingPolicy.UNAVAILABLE);
         tabs.getSelectionModel().selectedItemProperty().addListener((_, _, t) -> {
             logTab.setActive(t != null && "Лог".equals(t.getText()));
@@ -93,6 +96,9 @@ public final class JgptGui extends Application {
         }
         if (logTab != null) {
             logTab.shutdown();
+        }
+        if (speechTab != null) {
+            speechTab.shutdown();
         }
         if (chatEngine != null) {
             chatEngine.shutdown();

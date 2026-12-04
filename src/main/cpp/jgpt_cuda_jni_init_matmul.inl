@@ -143,9 +143,11 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_matmulGPUFp16(
     __half *d_Ah = nullptr, *d_Bh = nullptr;
     if (mm_ensure_half_AB(nelemA, nelemB, &d_Ah, &d_Bh) != 0) return;
 
-    launch_float_to_half(d_A, d_Ah, (int)nelemA);
-    launch_float_to_half(d_B, d_Bh, (int)nelemB);
-    CUDA_KERNEL_CHECK();
+    if (!launch_float_to_half(d_A, d_Ah, (int)nelemA) ||
+        !launch_float_to_half(d_B, d_Bh, (int)nelemB)) {
+        fprintf(stderr, "matmulGPUFp16: float→half conversion failed\n");
+        return;
+    }
 
     const float alpha = 1.0f, beta = 0.0f;
     cublasHandle_t handle = get_cublas_handle();
@@ -341,9 +343,11 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_matmulBatchedGPUFp16
     __half *d_Ah = nullptr, *d_Bh = nullptr;
     if (mb_ensure_half_AB(numA, numB, &d_Ah, &d_Bh) != 0) return;
 
-    launch_float_to_half(d_A, d_Ah, (int) numA);
-    launch_float_to_half(d_B, d_Bh, (int) numB);
-    CUDA_KERNEL_CHECK();
+    if (!launch_float_to_half(d_A, d_Ah, (int) numA) ||
+        !launch_float_to_half(d_B, d_Bh, (int) numB)) {
+        fprintf(stderr, "matmulBatchedGPUFp16: float→half conversion failed\n");
+        return;
+    }
 
     const float alpha = 1.0f;
     const float beta = 0.0f;
@@ -512,9 +516,11 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_matmulAddReluGPUFp16
     __half *d_Ah = nullptr, *d_Bh = nullptr;
     if (mm_ensure_half_AB(nelemA, nelemB, &d_Ah, &d_Bh) != 0) return;
 
-    launch_float_to_half(d_A, d_Ah, (int) nelemA);
-    launch_float_to_half(d_B, d_Bh, (int) nelemB);
-    CUDA_KERNEL_CHECK();
+    if (!launch_float_to_half(d_A, d_Ah, (int) nelemA) ||
+        !launch_float_to_half(d_B, d_Bh, (int) nelemB)) {
+        fprintf(stderr, "matmulAddReluGPUFp16: float→half conversion failed\n");
+        return;
+    }
 
     const float alpha = 1.0f;
     const float beta = 0.0f;
@@ -943,8 +949,9 @@ static cublasStatus_t attention_qkv_backward_fp16(
         const auto weight = reinterpret_cast<const float*>(dWeight);
         const __half* weight_h = jgpt_fp16_weight_lookup(weight, weight_count);
         if (weight_h == nullptr) {
-            launch_float_to_half_n(weight, scratch, weight_count);
-            if (jgpt_cuda_last_error() != cudaSuccess) return CUBLAS_STATUS_EXECUTION_FAILED;
+            if (!launch_float_to_half_n(weight, scratch, weight_count)) {
+                return CUBLAS_STATUS_EXECUTION_FAILED;
+            }
             weight_h = scratch;
         }
         const auto status = jgpt_cublas_gemm_half_inputs(handle, CUBLAS_OP_N, CUBLAS_OP_T,

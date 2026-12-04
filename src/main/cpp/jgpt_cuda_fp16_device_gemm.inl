@@ -29,7 +29,10 @@ int jgpt_fp16_weight_register(const float* data, size_t count) {
             || capture != cudaStreamCaptureStatusNone) return 0;
     __half* mirror = nullptr;
     if (cudaMalloc(reinterpret_cast<void**>(&mirror), count * sizeof(__half)) != cudaSuccess) return 0;
-    launch_float_to_half_n(data, mirror, count);
+    if (!launch_float_to_half_n(data, mirror, count)) {
+        cudaFree(mirror);
+        return 0;
+    }
     weight_mirrors.emplace(data, Fp16WeightMirror{mirror, count});
     return 1;
 }
@@ -39,7 +42,9 @@ void jgpt_fp16_weight_refresh(const float* data) {
     auto found = weight_mirrors.find(data);
     if (found != weight_mirrors.end()) {
         jgpt_cuda_ensure_stream();
-        launch_float_to_half_n(data, found->second.data, found->second.count);
+        if (!launch_float_to_half_n(data, found->second.data, found->second.count)) {
+            fprintf(stderr, "jgpt_fp16_weight_refresh: float→half conversion failed\n");
+        }
     }
 }
 
@@ -159,13 +164,13 @@ cublasStatus_t jgpt_cublas_device_gemm_rowmajor(
     jgpt_cuda_ensure_stream();
     if (__half* mirror = jgpt_fp16_weight_lookup(A, nelemA)) {
         Ah = mirror;
-    } else {
-        launch_float_to_half_n(A, Ah, nelemA);
+    } else if (!launch_float_to_half_n(A, Ah, nelemA)) {
+        return CUBLAS_STATUS_EXECUTION_FAILED;
     }
     if (__half* mirror = jgpt_fp16_weight_lookup(B, nelemB)) {
         Bh = mirror;
-    } else {
-        launch_float_to_half_n(B, Bh, nelemB);
+    } else if (!launch_float_to_half_n(B, Bh, nelemB)) {
+        return CUBLAS_STATUS_EXECUTION_FAILED;
     }
     return jgpt_cublas_gemm_half_inputs(handle, opA, opB, M, K, N, Ah, Bh, C, alpha, beta);
 }
@@ -206,8 +211,8 @@ cublasStatus_t jgpt_cublas_device_gemm_rowmajor_ah(
     jgpt_cuda_ensure_stream();
     if (__half* mirror = jgpt_fp16_weight_lookup(B, nelemB)) {
         Bh = mirror;
-    } else {
-        launch_float_to_half_n(B, Bh, nelemB);
+    } else if (!launch_float_to_half_n(B, Bh, nelemB)) {
+        return CUBLAS_STATUS_EXECUTION_FAILED;
     }
     return jgpt_cublas_gemm_half_inputs(handle, opA, opB, M, K, N, A, Bh, C, alpha, beta);
 }
@@ -266,13 +271,13 @@ cublasStatus_t jgpt_cublas_device_gemm_strided_colmajor(
     jgpt_cuda_ensure_stream();
     if (__half* mirror = jgpt_fp16_weight_lookup(A, nelemA)) {
         Ah = mirror;
-    } else {
-        launch_float_to_half_n(A, Ah, nelemA);
+    } else if (!launch_float_to_half_n(A, Ah, nelemA)) {
+        return CUBLAS_STATUS_EXECUTION_FAILED;
     }
     if (__half* mirror = jgpt_fp16_weight_lookup(B, nelemB)) {
         Bh = mirror;
-    } else {
-        launch_float_to_half_n(B, Bh, nelemB);
+    } else if (!launch_float_to_half_n(B, Bh, nelemB)) {
+        return CUBLAS_STATUS_EXECUTION_FAILED;
     }
     return cublasGemmStridedBatchedEx(
             handle,

@@ -78,13 +78,23 @@ if [[ -z "${JGPT_CUDA_LIB:-}" ]]; then
         export JGPT_CUDA_LIB="$root/build/libjgpt_cuda.so"
     fi
 fi
+# Verify companion extra library and Rust cubin before any Java launch.
+cuda_lib_dir="$(dirname "$JGPT_CUDA_LIB")"
+cuda_extra_lib="$cuda_lib_dir/libjgpt_cuda_extra.so"
+if [[ ! -s "$cuda_extra_lib" ]]; then
+    fail "Missing companion CUDA extra library: $cuda_extra_lib (expected next to $JGPT_CUDA_LIB)"
+fi
+export JGPT_CUDA_EXTRA_LIB="$cuda_extra_lib"
 if [[ "$JGPT_CUDA_LIB" != "$root/build/libjgpt_cuda.so" ]]; then
     skip_build=1
 fi
 if (( skip_build )); then
     [[ -s "$JGPT_CUDA_LIB" ]] || fail "Missing CUDA library: $JGPT_CUDA_LIB"
+    [[ -s "$JGPT_CUDA_EXTRA_LIB" ]] || fail "Missing CUDA extra library: $JGPT_CUDA_EXTRA_LIB"
     [[ -s "$JGPT_RUST_CUDA_CUBIN" ]] || fail "Missing Rust cubin: $JGPT_RUST_CUDA_CUBIN"
 fi
+# Packed QKV forward path:可通过 JGPT_QKV_PACKED={true|false} переключить для A/B.
+export JGPT_QKV_PACKED="${JGPT_QKV_PACKED:-true}"
 
 log_file="$root/training_12L_768.log"
 export JGPT_FINETUNE=0
@@ -102,8 +112,8 @@ printf '[12L-768] seq=%s batch=%s accum=%s dropout=%s loss=%s graph=%s\n' \
     "$JGPT_MAX_SEQ_LEN" "$JGPT_BATCH_SIZE" "$JGPT_ACCUMULATION_STEPS" "$JGPT_DROPOUT" \
     "$JGPT_TRAIN_LOSS_MODE" "$JGPT_DECODER_LAYER_CUDA_GRAPH"
 printf '[12L-768] token_cache=%s  Java memory=%s\n' "${JGPT_TOKEN_CACHE:-1}" "$JGPT_JAVA_MEM"
-printf '[12L-768] cuda=%s\n[12L-768] cubin=%s\n' "$JGPT_CUDA_LIB" "$JGPT_RUST_CUDA_CUBIN"
-printf '[12L-768] backward fusedFp16 rmsNormHalf directWeightGrad\n'
+printf '[12L-768] cuda=%s\n[12L-768] cuda_extra=%s\n[12L-768] cubin=%s\n' "$JGPT_CUDA_LIB" "$JGPT_CUDA_EXTRA_LIB" "$JGPT_RUST_CUDA_CUBIN"
+printf '[12L-768] qkvPacked=%s backward fusedFp16 rmsNormHalf directWeightGrad\n' "$JGPT_QKV_PACKED"
 (( ! check_only )) || exit 0
 
 if (( ! skip_build )); then
@@ -118,7 +128,7 @@ classpath="$root/target/classes:$(tr -d '\r\n' < "$classpath_file")"
 
 "$JAVA_HOME/bin/java" "$JGPT_JAVA_MEM" \
     -Djgpt.cuda.lib="$JGPT_CUDA_LIB" \
-    -Djgpt.forward.qkvPacked=true \
+    -Djgpt.forward.qkvPacked="$JGPT_QKV_PACKED" \
     -Djgpt.backward.fusedFp16=true \
     -Djgpt.backward.rmsNormHalf=true \
     -Djgpt.backward.directWeightGrad=true \

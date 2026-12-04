@@ -120,10 +120,12 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_nativeConvertFloatDe
     (void) clazz;
     if (srcFloat == 0 || dstHalf == 0 || n <= 0) return;
     jgpt_cuda_ensure_stream();
-    launch_float_to_half(
-        reinterpret_cast<const float*>(static_cast<uintptr_t>(srcFloat)),
-        reinterpret_cast<__half*>(static_cast<uintptr_t>(dstHalf)),
-        n);
+    if (!launch_float_to_half(
+            reinterpret_cast<const float*>(static_cast<uintptr_t>(srcFloat)),
+            reinterpret_cast<__half*>(static_cast<uintptr_t>(dstHalf)),
+            n)) {
+        fprintf(stderr, "nativeConvertFloatDeviceToHalfDevice: float→half conversion failed\n");
+    }
 }
 
 JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_nativeConvertHalfDeviceToFloatDevice(

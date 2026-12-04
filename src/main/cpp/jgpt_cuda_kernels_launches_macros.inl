@@ -75,23 +75,28 @@ __global__ void float_to_half_kernel(const float* __restrict__ src, __half* __re
     dst[i] = __float2half_rn(src[i]);
 }
 
-static void launch_float_to_half(const float* d_src, __half* d_dst, int n) {
-    if (n <= 0) return;
+static bool launch_float_to_half(const float* d_src, __half* d_dst, int n) {
+    if (n <= 0) return true;
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
     JGPT_LAUNCH_RUST(float_to_half_kernel, blocks, threads, 0, kTensorCudaStream, d_src, d_dst, n);
     cudaError_t err = jgpt_cuda_last_error();
-    if (err != cudaSuccess) fprintf(stderr, "launch_float_to_half error: %s\n", cudaGetErrorString(err));
+    if (err != cudaSuccess) {
+        fprintf(stderr, "launch_float_to_half error: %s\n", cudaGetErrorString(err));
+        return false;
+    }
+    return true;
 }
 
-static void launch_float_to_half_n(const float* d_src, __half* d_dst, size_t n) {
+static bool launch_float_to_half_n(const float* d_src, __half* d_dst, size_t n) {
     while (n > 0U) {
         const int chunk = n > static_cast<size_t>(INT_MAX) ? INT_MAX : static_cast<int>(n);
-        launch_float_to_half(d_src, d_dst, chunk);
+        if (!launch_float_to_half(d_src, d_dst, chunk)) return false;
         d_src += chunk;
         d_dst += chunk;
         n -= static_cast<size_t>(chunk);
     }
+    return true;
 }
 
 __global__ void half_to_float_kernel(const __half* __restrict__ src, float* __restrict__ dst, int n) {

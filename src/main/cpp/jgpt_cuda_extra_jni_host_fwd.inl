@@ -241,7 +241,8 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_layerNormGPU(
 
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (outer + threads - 1) / threads;
-    layer_norm_fwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_x, d_g, d_b, d_o, outer, lastDim, eps);
+    JGPT_LAUNCH_RUST(layer_norm_fwd_kernel, blocks, threads, 0, kTensorCudaStream,
+        d_x, d_g, d_b, d_o, outer, lastDim, eps);
     CUDA_KERNEL_CHECK();
     JniFloatArrayScope po_raii12(env, h_out, 0);
     if (!po_raii12) {
@@ -290,7 +291,13 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_rmsNormGPU(
 
     int threads = jgpt_cuda_get_optimal_block_size();
     (void) threads;
-    launch_rms_norm_fwd(d_x, d_g, d_o, outer, lastDim, eps);
+    if (!launch_rms_norm_fwd(d_x, d_g, d_o, outer, lastDim, eps)) {
+        cudaFree(d_x);
+        cudaFree(d_g);
+        cudaFree(d_o);
+        jgpt_jni_throw_illegal_state(env, "RMSNorm CUDA launch failed");
+        return;
+    }
     JniFloatArrayScope po_raii15(env, h_out, 0);
     if (!po_raii15) {
         cudaFree(d_x);
@@ -309,7 +316,6 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_rmsNormGPU(
 JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_rmsNormGPUDevice(
     JNIEnv* env, jclass clazz, jlong dX, jlong dGamma, jfloat eps, jlong dOut, jint outer, jint lastDim,
     jboolean useFp16) {
-    (void) env;
     (void) clazz;
     if (dX == 0 || dGamma == 0 || dOut == 0 || outer <= 0 || lastDim <= 0) {
         return;
@@ -320,29 +326,15 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_rmsNormGPUDevice(
     float* out = reinterpret_cast<float*>(static_cast<uintptr_t>(dOut));
     int threads = jgpt_cuda_get_optimal_block_size();
     (void) threads;
-    launch_rms_norm_fwd(x, gamma, out, outer, lastDim, eps);
+    if (!launch_rms_norm_fwd(x, gamma, out, outer, lastDim, eps)) {
+        jgpt_jni_throw_illegal_state(env, "Device RMSNorm CUDA launch failed");
+    }
 }
 
-JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_rmsNormMatmulLmHeadGPUDevice(
-    JNIEnv* env, jclass clazz,
-    jlong dX,
-    jlong dGamma,
-    jfloat eps,
-    jlong dNormOut,
-    jlong dW,
-    jlong dLogits,
-    jint rows,
-    jint dModel,
-    jint vocab,
-    jboolean useFp16Rms) {
-    (void) env;
-    (void) clazz;
-    (void) dNormOut;  // Ignored - always use cuBLAS path with cached buffer
-    if (dX == 0 || dGamma == 0 || dW == 0 || dLogits == 0) {
-        return;
-    }
-    if (rows <= 0 || dModel <= 0 || vocab <= 0) {
-        return;
+static bool rms_norm_matmul_lm_head_device(jlong dX, jlong dGamma, jfloat eps, jlong dNormOut,
+        jlong dW, jlong dLogits, jint rows, jint dModel, jint vocab) {
+    if (dX == 0 || dGamma == 0 || dW == 0 || dLogits == 0 || rows <= 0 || dModel <= 0 || vocab <= 0) {
+        return false;
     }
     jgpt_cuda_ensure_stream();
     const float* x = reinterpret_cast<const float*>(static_cast<uintptr_t>(dX));
@@ -350,28 +342,47 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_rmsNormMatmulLmHeadG
     const float* w = reinterpret_cast<const float*>(static_cast<uintptr_t>(dW));
     float* logits = reinterpret_cast<float*>(static_cast<uintptr_t>(dLogits));
 
-    // Always use cuBLAS path: RMSNorm → cached buffer → cuBLAS GEMM
-    size_t normOutBytes = (size_t) rows * (size_t) dModel * sizeof(float);
-    float* normOut = jgpt_extra::jgpt_extra_tls().lm_head_norm.ensure(normOutBytes);
+    float* normOut = reinterpret_cast<float*>(static_cast<uintptr_t>(dNormOut));
     if (normOut == nullptr) {
-        fprintf(stderr, "rmsNormMatmulLmHeadGPUDevice: failed to allocate temp buffer (%zu bytes)\n", normOutBytes);
-        return;
+        const size_t normOutBytes = (size_t) rows * (size_t) dModel * sizeof(float);
+        normOut = jgpt_extra::jgpt_extra_tls().lm_head_norm.ensure(normOutBytes);
+        if (normOut == nullptr) {
+            fprintf(stderr, "rmsNormMatmulLmHeadGPUDevice: failed to allocate temp buffer (%zu bytes)\n", normOutBytes);
+            return false;
+        }
     }
-    
-    launch_rms_norm_fwd(x, gamma, normOut, rows, dModel, eps);
-    
-    const float alpha = 1.0f;
-    const float beta = 0.0f;
+
     cublasHandle_t handle = get_extra_cublas_handle();
     if (handle == nullptr) {
         fprintf(stderr, "rmsNormMatmulLmHeadGPUDevice: cuBLAS handle unavailable\n");
-        return;
+        return false;
     }
-    cublasStatus_t st = jgpt_cublas_device_gemm_rowmajor(
-            handle, 0, 0, rows, dModel, vocab, normOut, w, logits, alpha, beta);
-    if (st != CUBLAS_STATUS_SUCCESS) {
-        fprintf(stderr, "rmsNormMatmulLmHeadGPUDevice: device GEMM failed (status %d)\n", (int) st);
+    // Backward reads the same normalized activations that this GEMM consumes.
+    if (!launch_rms_norm_fwd(x, gamma, normOut, rows, dModel, eps)) {
+        return false;
     }
+    cublasStatus_t status = jgpt_cublas_device_gemm_rowmajor(
+            handle, 0, 0, rows, dModel, vocab, normOut, w, logits, 1.f, 0.f);
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        fprintf(stderr, "rmsNormMatmulLmHeadGPUDevice: device GEMM failed (status %d)\n", (int) status);
+        return false;
+    }
+    return true;
+}
+
+JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_rmsNormMatmulLmHeadGPUDevice(
+        JNIEnv* env, jclass, jlong dX, jlong dGamma, jfloat eps, jlong dNormOut,
+        jlong dW, jlong dLogits, jint rows, jint dModel, jint vocab, jboolean) {
+    if (!rms_norm_matmul_lm_head_device(dX, dGamma, eps, dNormOut, dW, dLogits, rows, dModel, vocab)) {
+        jgpt_jni_throw_illegal_state(env, "Device RMSNorm and LM head failed");
+    }
+}
+
+JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_rmsNormMatmulLmHeadWithNormGPUDevice(
+        JNIEnv*, jclass, jlong dX, jlong dGamma, jfloat eps, jlong dNormOut,
+        jlong dW, jlong dLogits, jint rows, jint dModel, jint vocab) {
+    return dNormOut != 0 && rms_norm_matmul_lm_head_device(
+            dX, dGamma, eps, dNormOut, dW, dLogits, rows, dModel, vocab) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_rmsNormMatmulFfnW1W3GPUDevice(
@@ -389,7 +400,6 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_rmsNormMatmulFfnW1W3
     jint dModel,
     jint dInt,
     jboolean useFp16Rms) {
-    (void) env;
     (void) clazz;
     if (dX == 0 || dGamma == 0 || dNormOut == 0 || dW1 == 0 || dW3 == 0 || dH1 == 0 || dGate == 0) {
         return;
@@ -408,10 +418,48 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_rmsNormMatmulFfnW1W3
     jgpt_cuda_ensure_stream();
     int threads = jgpt_cuda_get_optimal_block_size();
     (void) threads;
-    launch_rms_norm_fwd(x, gamma, normOut, rows, dModel, eps);
-    if (jgpt_cuda_ffn_w1w3_strided_batched_device(normOut, w1, w3, h1, gate, rows, dModel, dInt) != 1) {
-        fprintf(stderr, "rmsNormMatmulFfnW1W3GPUDevice: W1+W3 strided batched failed\n");
+    if (!launch_rms_norm_fwd(x, gamma, normOut, rows, dModel, eps)) {
+        jgpt_jni_throw_illegal_state(env, "FFN RMSNorm CUDA launch failed");
+        return;
     }
+    if (jgpt_cuda_ffn_w1w3_strided_batched_device(normOut, w1, w3, h1, gate, rows, dModel, dInt) != 1) {
+        jgpt_jni_throw_illegal_state(env, "FFN W1/W3 projection failed");
+    }
+}
+
+JNIEXPORT jlong JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_rmsNormFfnW1W3PackGPUDevice(
+    JNIEnv*, jclass, jlong dX, jlong dGamma, jfloat eps, jlong dNormOut, jlong dW1, jlong dW3,
+    jint rows, jint dModel, jint dInt) {
+    if (dX == 0 || dGamma == 0 || dNormOut == 0 || dW1 == 0 || dW3 == 0 || rows <= 0 || dModel <= 0 || dInt <= 0) {
+        return 0;
+    }
+    jgpt_cuda_ensure_stream();
+    if (!launch_rms_norm_fwd(
+            reinterpret_cast<const float*>(static_cast<uintptr_t>(dX)),
+            reinterpret_cast<const float*>(static_cast<uintptr_t>(dGamma)),
+            reinterpret_cast<float*>(static_cast<uintptr_t>(dNormOut)),
+            rows, dModel, eps)) {
+        return 0;
+    }
+    float* pack = jgpt_cuda_ffn_w1w3_strided_batched_pack(
+            reinterpret_cast<float*>(static_cast<uintptr_t>(dNormOut)),
+            reinterpret_cast<const float*>(static_cast<uintptr_t>(dW1)),
+            reinterpret_cast<const float*>(static_cast<uintptr_t>(dW3)),
+            rows, dModel, dInt);
+    return static_cast<jlong>(reinterpret_cast<uintptr_t>(pack));
+}
+
+JNIEXPORT jlong JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_ffnW1W3PackGPUDevice(
+    JNIEnv*, jclass, jlong dXnorm, jlong dW1, jlong dW3, jint rows, jint dModel, jint dInt) {
+    if (dXnorm == 0 || dW1 == 0 || dW3 == 0 || rows <= 0 || dModel <= 0 || dInt <= 0) {
+        return 0;
+    }
+    float* pack = jgpt_cuda_ffn_w1w3_strided_batched_pack(
+            reinterpret_cast<float*>(static_cast<uintptr_t>(dXnorm)),
+            reinterpret_cast<const float*>(static_cast<uintptr_t>(dW1)),
+            reinterpret_cast<const float*>(static_cast<uintptr_t>(dW3)),
+            rows, dModel, dInt);
+    return static_cast<jlong>(reinterpret_cast<uintptr_t>(pack));
 }
 
 JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_geluGPU(
@@ -435,7 +483,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_geluGPU(
     /* No sync: kernel launch on same stream is ordered after H2D automatically. */
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    gelu_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_a, d_b, n);
+    JGPT_LAUNCH_RUST(gelu_kernel, blocks, threads, 0, kTensorCudaStream, d_a, d_b, n);
     JniFloatArrayScope pb_raii17(env, h_dst, 0);
     if (!pb_raii17) {
         cudaFree(d_a);
@@ -469,7 +517,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_sigmoidGPU(
     /* No sync: kernel launch on same stream is ordered after H2D automatically. */
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    sigmoid_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_a, d_b, n);
+    JGPT_LAUNCH_RUST(sigmoid_kernel, blocks, threads, 0, kTensorCudaStream, d_a, d_b, n);
     JniFloatArrayScope pb_raii19(env, h_dst, 0);
     if (!pb_raii19) {
         cudaFree(d_a);
@@ -493,7 +541,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_sigmoidGPUDevice(
     float* dst = reinterpret_cast<float*>(static_cast<uintptr_t>(dDst));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    sigmoid_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(src, dst, n);
+    JGPT_LAUNCH_RUST(sigmoid_kernel, blocks, threads, 0, kTensorCudaStream, src, dst, n);
 }
 
 JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_dropoutGPU(
@@ -535,7 +583,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_dropoutGPU(
     CUDA_CHECK_X(cudaMemcpyAsync(d_a, pa_raii.ptr, bytes, cudaMemcpyHostToDevice, kTensorCudaStream));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    dropout_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_a, d_b, n, p, (unsigned long long) seed);
+    JGPT_LAUNCH_RUST(dropout_kernel, blocks, threads, 0, kTensorCudaStream, d_a, d_b, n, p, (unsigned long long) seed);
     JniFloatArrayScope pb_raii2(env, h_dst, 0);
     if (!pb_raii2) {
         cudaFree(d_a);
@@ -577,7 +625,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_dropoutGPUDevice(
     float* dst = reinterpret_cast<float*>(static_cast<uintptr_t>(dDst));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    dropout_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(src, dst, n, p, (unsigned long long) seed);
+    JGPT_LAUNCH_RUST(dropout_kernel, blocks, threads, 0, kTensorCudaStream, src, dst, n, p, (unsigned long long) seed);
 }
 
 JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_multiplyGPU(
@@ -604,7 +652,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_multiplyGPU(
     CUDA_CHECK_X(cudaMemcpyAsync(d_b, pb_raii21.ptr, bytes, cudaMemcpyHostToDevice, kTensorCudaStream));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    mul_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_a, d_b, d_c, n);
+    JGPT_LAUNCH_RUST(mul_kernel, blocks, threads, 0, kTensorCudaStream, d_a, d_b, d_c, n);
     JniFloatArrayScope pc_raii22(env, h_c, 0);
     if (!pc_raii22) {
         cudaFree(d_a);
@@ -631,7 +679,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_multiplyGPUDevice(
     float* c = reinterpret_cast<float*>(static_cast<uintptr_t>(dC));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    mul_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(a, b, c, n);
+    JGPT_LAUNCH_RUST(mul_kernel, blocks, threads, 0, kTensorCudaStream, a, b, c, n);
 }
 
 JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_multiplyScalarGPU(
@@ -655,7 +703,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_multiplyScalarGPU(
     /* No sync: kernel launch on same stream is ordered after H2D automatically. */
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    mul_scalar_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_a, d_b, n, scalar);
+    JGPT_LAUNCH_RUST(mul_scalar_kernel, blocks, threads, 0, kTensorCudaStream, d_a, d_b, n, scalar);
     JniFloatArrayScope pb_raii24(env, h_b, 0);
     if (!pb_raii24) {
         cudaFree(d_a);
@@ -702,7 +750,8 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_applyCausalMask3DGPU
     CUDA_CHECK_X(cudaStreamSynchronize(kTensorCudaStream));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
-    apply_causal_mask_3d_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_s, d_m, d_o, batch, seqLen);
+    JGPT_LAUNCH_RUST(apply_causal_mask_3d_kernel, blocks, threads, 0, kTensorCudaStream,
+        d_s, d_m, d_o, batch, seqLen);
     JniFloatArrayScope po_raii27(env, h_out, 0);
     if (!po_raii27) {
         cudaFree(d_s);
@@ -744,7 +793,8 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_transpose2DLastGPU(
     CUDA_CHECK_X(cudaStreamSynchronize(kTensorCudaStream));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
-    transpose_2d_last_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_s, d_d, d0, d1, d2);
+    JGPT_LAUNCH_RUST(transpose_2d_last_kernel, blocks, threads, 0, kTensorCudaStream,
+        d_s, d_d, d0, d1, d2);
     JniFloatArrayScope pd_raii29(env, h_dst, 0);
     if (!pd_raii29) {
         cudaFree(d_s);
@@ -761,7 +811,8 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_splitHeadsGPUDevice(
     JNIEnv* env, jclass clazz, jlong dSrc, jlong dDst, jint batch, jint seqLen, jint dModel, jint numHeads) {
     (void) env;
     (void) clazz;
-    if (dSrc == 0 || dDst == 0 || batch <= 0 || seqLen <= 0 || dModel <= 0) {
+    if (dSrc == 0 || dDst == 0 || batch <= 0 || seqLen <= 0 || dModel <= 0
+            || numHeads <= 0 || dModel % numHeads != 0) {
         return;
     }
     const long long total_ll = static_cast<long long>(batch) * static_cast<long long>(seqLen) * static_cast<long long>(dModel);
@@ -773,7 +824,62 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_splitHeadsGPUDevice(
     float* dst = reinterpret_cast<float*>(static_cast<uintptr_t>(dDst));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
-    split_heads_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(src, dst, batch, seqLen, dModel, numHeads);
+    JGPT_LAUNCH_RUST(split_heads_kernel, blocks, threads, 0, kTensorCudaStream,
+        src, dst, batch, seqLen, dModel, numHeads);
+}
+
+#if defined(JGPT_ENABLE_RUST_KERNELS)
+static jboolean launch_half64(int count, const float* src, __half* dst,
+        int batch, int seq, int heads, int positionBase, bool rope) {
+    if (!jgpt_rust_kernels_enabled() || count <= 0 || src == nullptr || dst == nullptr) {
+        return JNI_FALSE;
+    }
+    jgpt_cuda_ensure_stream();
+    const int threads = jgpt_cuda_get_optimal_block_size();
+    const int blocks = 1 + (count - 1) / threads;
+    if (rope) {
+        using Kernel = void (*)(const float*, __half*, int, int, int, int);
+        static CUkernel function = nullptr;
+        static const auto lookup = jgpt_rust_kernel_lookup("split_rope_half64_kernel", &function);
+        jgpt_launch_rust_kernel(static_cast<Kernel>(nullptr), lookup, function, "split_rope_half64_kernel",
+                blocks, threads, 0, kTensorCudaStream, src, dst, batch, seq, heads, positionBase);
+    } else {
+        using Kernel = void (*)(const float*, __half*, int, int, int);
+        static CUkernel function = nullptr;
+        static const auto lookup = jgpt_rust_kernel_lookup("split_heads_cast_half64_kernel", &function);
+        jgpt_launch_rust_kernel(static_cast<Kernel>(nullptr), lookup, function, "split_heads_cast_half64_kernel",
+                blocks, threads, 0, kTensorCudaStream, src, dst, batch, seq, heads);
+    }
+    return jgpt_cuda_last_error() == cudaSuccess ? JNI_TRUE : JNI_FALSE;
+}
+#endif
+
+JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_splitRopeHalf64GPUDevice(
+    JNIEnv*, jclass, jlong src, jlong dst, jint batch, jint seq, jint heads, jint positionBase) {
+#if defined(JGPT_ENABLE_RUST_KERNELS)
+    const long long pairs = (long long) batch * seq * heads * 32;
+    if (pairs <= 0 || pairs > INT_MAX) return JNI_FALSE;
+    return launch_half64((int) pairs,
+            reinterpret_cast<const float*>(src), reinterpret_cast<__half*>(dst),
+            batch, seq, heads, positionBase, true);
+#else
+    (void) src; (void) dst; (void) batch; (void) seq; (void) heads; (void) positionBase;
+    return JNI_FALSE;
+#endif
+}
+
+JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_splitHalf64GPUDevice(
+    JNIEnv*, jclass, jlong src, jlong dst, jint batch, jint seq, jint heads) {
+#if defined(JGPT_ENABLE_RUST_KERNELS)
+    const long long count = (long long) batch * seq * heads * 64;
+    if (count <= 0 || count > INT_MAX) return JNI_FALSE;
+    return launch_half64((int) count,
+            reinterpret_cast<const float*>(src), reinterpret_cast<__half*>(dst),
+            batch, seq, heads, 0, false);
+#else
+    (void) src; (void) dst; (void) batch; (void) seq; (void) heads;
+    return JNI_FALSE;
+#endif
 }
 
 JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_concatHeadsGPUDevice(
@@ -798,7 +904,8 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_concatHeadsGPUDevice
     float* dst = reinterpret_cast<float*>(static_cast<uintptr_t>(dDst));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
-    concat_heads_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(src, dst, batch, numHeads, seqLen, dHead);
+    JGPT_LAUNCH_RUST(concat_heads_kernel, blocks, threads, 0, kTensorCudaStream,
+        src, dst, batch, numHeads, seqLen, dHead);
 }
 
 JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_copyKvHeads4dToCacheGPUDevice(
@@ -832,8 +939,8 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_copyKvHeads4dToCache
     const int total = static_cast<int>(total_ll);
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
-    kv_heads4d_to_cache_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(
-            srcBase, dst, numHeads, seqLen, maxSeqLen, dHead);
+    JGPT_LAUNCH_RUST(kv_heads4d_to_cache_kernel, blocks, threads, 0, kTensorCudaStream,
+        srcBase, dst, numHeads, seqLen, maxSeqLen, dHead);
 }
 
 JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_applyRoPE4DGPU(
@@ -885,8 +992,8 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_applyRoPE4DGPU(
 
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
-    rope_4d_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(
-            d_s, d_d, batch, numHeads, seqLen, dHead, d_pos, posLen, posBaseOffset);
+    JGPT_LAUNCH_RUST(rope_4d_kernel, blocks, threads, 0, kTensorCudaStream,
+        d_s, d_d, batch, numHeads, seqLen, dHead, d_pos, posLen, posBaseOffset);
     JniFloatArrayScope pd_raii31(env, h_dst, 0);
     if (!pd_raii31) {
         cudaFree(d_s);
@@ -937,8 +1044,8 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_applyRoPE4DGPUDevice
 
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
-    rope_4d_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(
-            src, dst, batch, numHeads, seqLen, dHead, d_pos, posLen, posBaseOffset);
+    JGPT_LAUNCH_RUST(rope_4d_kernel, blocks, threads, 0, kTensorCudaStream,
+        src, dst, batch, numHeads, seqLen, dHead, d_pos, posLen, posBaseOffset);
     if (d_pos) {
         cudaFree(d_pos);
     }
@@ -995,8 +1102,8 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_applyRoPEBackward4DG
 
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
-    rope_4d_bwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(
-            d_gy, d_gx, batch, numHeads, seqLen, dHead, d_pos, posLen, posBaseOffset);
+    JGPT_LAUNCH_RUST(rope_4d_bwd_kernel, blocks, threads, 0, kTensorCudaStream,
+        d_gy, d_gx, batch, numHeads, seqLen, dHead, d_pos, posLen, posBaseOffset);
     JniFloatArrayScope pgx_out_raii35(env, h_gradX, 0);
     if (!pgx_out_raii35) {
         cudaFree(d_gy);
@@ -1038,8 +1145,8 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_applyRoPEBackward4DG
     CUDA_CHECK_X(cudaMemsetAsync(gradX, 0, gxBytes, kTensorCudaStream));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
-    rope_4d_bwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(
-            gradY, gradX, batch, numHeads, seqLen, dHead, nullptr, seqLen, posBaseOffset);
+    JGPT_LAUNCH_RUST(rope_4d_bwd_kernel, blocks, threads, 0, kTensorCudaStream,
+        gradY, gradX, batch, numHeads, seqLen, dHead, nullptr, seqLen, posBaseOffset);
 }
 
 JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_embeddingTokenForwardGPU(
@@ -1079,9 +1186,11 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_embeddingTokenForwar
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
     if (useFp16 == JNI_TRUE) {
-        embedding_token_fwd_kernel_fp16<<<blocks, threads, 0, kTensorCudaStream>>>(d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
+        JGPT_LAUNCH_RUST(embedding_token_fwd_kernel_fp16, blocks, threads, 0, kTensorCudaStream,
+        d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
     } else {
-        embedding_token_fwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
+        JGPT_LAUNCH_RUST(embedding_token_fwd_kernel, blocks, threads, 0, kTensorCudaStream,
+        d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
     }
     JniFloatArrayScope po_raii38(env, h_out, 0);
     if (!po_raii38) {
@@ -1141,9 +1250,11 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_embeddingTokenForwar
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
     if (useFp16 == JNI_TRUE) {
-        embedding_token_fwd_kernel_fp16<<<blocks, threads, 0, kTensorCudaStream>>>(d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
+        JGPT_LAUNCH_RUST(embedding_token_fwd_kernel_fp16, blocks, threads, 0, kTensorCudaStream,
+        d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
     } else {
-        embedding_token_fwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
+        JGPT_LAUNCH_RUST(embedding_token_fwd_kernel, blocks, threads, 0, kTensorCudaStream,
+        d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
     }
     JniFloatArrayScope po_raii40(env, h_out, 0);
     if (!po_raii40) {
@@ -1194,9 +1305,11 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_embeddingTokenForwar
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
     if (useFp16 == JNI_TRUE) {
-        embedding_token_fwd_kernel_fp16<<<blocks, threads, 0, kTensorCudaStream>>>(d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
+        JGPT_LAUNCH_RUST(embedding_token_fwd_kernel_fp16, blocks, threads, 0, kTensorCudaStream,
+        d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
     } else {
-        embedding_token_fwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
+        JGPT_LAUNCH_RUST(embedding_token_fwd_kernel, blocks, threads, 0, kTensorCudaStream,
+        d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
     }
     JniFloatArrayScope po_raii42(env, h_out, 0);
     if (!po_raii42) {
@@ -1243,13 +1356,13 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_embeddingTokenForwar
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
     if (useFp16 == JNI_TRUE) {
-        embedding_token_fwd_kernel_fp16<<<blocks, threads, 0, kTensorCudaStream>>>(
-            d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
+        JGPT_LAUNCH_RUST(embedding_token_fwd_kernel_fp16, blocks, threads, 0, kTensorCudaStream,
+        d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
     } else {
-        embedding_token_fwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(
-            d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
+        JGPT_LAUNCH_RUST(embedding_token_fwd_kernel, blocks, threads, 0, kTensorCudaStream,
+        d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
     }
-    cudaError_t err = cudaGetLastError();
+    cudaError_t err = jgpt_cuda_last_error();
     if (err != cudaSuccess) {
         fprintf(stderr, "embeddingTokenForwardGPUDeviceWeightsToDevice: %s\n", cudaGetErrorString(err));
     }
@@ -1293,9 +1406,11 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_embeddingTokenForwar
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
     if (useFp16 == JNI_TRUE) {
-        embedding_token_fwd_kernel_fp16<<<blocks, threads, 0, kTensorCudaStream>>>(d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
+        JGPT_LAUNCH_RUST(embedding_token_fwd_kernel_fp16, blocks, threads, 0, kTensorCudaStream,
+        d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
     } else {
-        embedding_token_fwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
+        JGPT_LAUNCH_RUST(embedding_token_fwd_kernel, blocks, threads, 0, kTensorCudaStream,
+        d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
     }
     JniFloatArrayScope po_raii44(env, h_out, 0);
     if (!po_raii44) {
@@ -1345,13 +1460,13 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_embeddingTokenForwar
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
     if (useFp16 == JNI_TRUE) {
-        embedding_token_fwd_kernel_fp16<<<blocks, threads, 0, kTensorCudaStream>>>(
-            d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
+        JGPT_LAUNCH_RUST(embedding_token_fwd_kernel_fp16, blocks, threads, 0, kTensorCudaStream,
+        d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
     } else {
-        embedding_token_fwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(
-            d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
+        JGPT_LAUNCH_RUST(embedding_token_fwd_kernel, blocks, threads, 0, kTensorCudaStream,
+        d_tok, d_w, d_out, batch, seqLen, dModel, vocabSize);
     }
-    cudaError_t err = cudaGetLastError();
+    cudaError_t err = jgpt_cuda_last_error();
     if (err != cudaSuccess) {
         fprintf(stderr, "embeddingTokenForwardGPUDirectDeviceWeightsToDevice: %s\n", cudaGetErrorString(err));
     }
@@ -1394,7 +1509,8 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_embeddingTokenBackwa
             static_cast<long long>(batch) * static_cast<long long>(seqLen) * static_cast<long long>(dModel));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
-    embedding_token_bwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_tok, d_go, d_gw, batch, seqLen, dModel, vocabSize);
+    JGPT_LAUNCH_RUST(embedding_token_bwd_kernel, blocks, threads, 0, kTensorCudaStream,
+        d_tok, d_go, d_gw, batch, seqLen, dModel, vocabSize);
     JniFloatArrayScope pgw_out_raii48(env, h_gradWeights, 0);
     if (!pgw_out_raii48) {
         cudaFree(d_tok); cudaFree(d_go); cudaFree(d_gw);
@@ -1443,7 +1559,8 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_embeddingTokenBackwa
             static_cast<long long>(batch) * static_cast<long long>(seqLen) * static_cast<long long>(dModel));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
-    embedding_token_bwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_tok, d_go, d_gw, batch, seqLen, dModel, vocabSize);
+    JGPT_LAUNCH_RUST(embedding_token_bwd_kernel, blocks, threads, 0, kTensorCudaStream,
+        d_tok, d_go, d_gw, batch, seqLen, dModel, vocabSize);
     cudaFree(d_tok);
     cudaFree(d_go);
 }
@@ -1479,7 +1596,8 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_embeddingPositionBac
             static_cast<long long>(batch) * static_cast<long long>(seqLen) * static_cast<long long>(dModel));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
-    embedding_position_bwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_gc, d_gw, batch, seqLen, dModel);
+    JGPT_LAUNCH_RUST(embedding_position_bwd_kernel, blocks, threads, 0, kTensorCudaStream,
+        d_gc, d_gw, batch, seqLen, dModel);
     JniFloatArrayScope pgw_out_raii53(env, h_gradWeights, 0);
     if (!pgw_out_raii53) {
         cudaFree(d_gc); cudaFree(d_gw);
@@ -1521,7 +1639,8 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_embeddingPositionBac
             static_cast<long long>(batch) * static_cast<long long>(seqLen) * static_cast<long long>(dModel));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
-    embedding_position_bwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_gc, d_gw, batch, seqLen, dModel);
+    JGPT_LAUNCH_RUST(embedding_position_bwd_kernel, blocks, threads, 0, kTensorCudaStream,
+        d_gc, d_gw, batch, seqLen, dModel);
     cudaFree(d_gc);
 }
 
@@ -1556,8 +1675,8 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_embeddingTokenBackwa
             static_cast<long long>(batch) * static_cast<long long>(seqLen) * static_cast<long long>(dModel));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
-    embedding_token_bwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(
-            d_tok, d_go, d_gw, batch, seqLen, dModel, vocabSize);
+    JGPT_LAUNCH_RUST(embedding_token_bwd_kernel, blocks, threads, 0, kTensorCudaStream,
+        d_tok, d_go, d_gw, batch, seqLen, dModel, vocabSize);
     cudaFree(d_tok);
 }
 
@@ -1582,7 +1701,8 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_embeddingPositionBac
             static_cast<long long>(batch) * static_cast<long long>(seqLen) * static_cast<long long>(dModel));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
-    embedding_position_bwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_gc, d_gw, batch, seqLen, dModel);
+    JGPT_LAUNCH_RUST(embedding_position_bwd_kernel, blocks, threads, 0, kTensorCudaStream,
+        d_gc, d_gw, batch, seqLen, dModel);
 }
 
 JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_addPositionEmbeddingGPUDeviceWeightsWithOffset(
@@ -1619,9 +1739,9 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_addPositionEmbedding
             static_cast<long long>(batch) * static_cast<long long>(seqLen) * static_cast<long long>(dModel));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
-    add_position_embedding_broadcast_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(
+    JGPT_LAUNCH_RUST(add_position_embedding_broadcast_kernel, blocks, threads, 0, kTensorCudaStream,
         d_x, d_pw, posRowStart, batch, seqLen, dModel);
-    cudaError_t err = cudaGetLastError();
+    cudaError_t err = jgpt_cuda_last_error();
     if (err != cudaSuccess) {
         fprintf(stderr, "addPositionEmbeddingGPUDeviceWeights: %s\n", cudaGetErrorString(err));
     }
@@ -1660,9 +1780,9 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_addPositionEmbedding
             static_cast<long long>(batch) * static_cast<long long>(seqLen) * static_cast<long long>(dModel));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
-    add_position_embedding_broadcast_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(
+    JGPT_LAUNCH_RUST(add_position_embedding_broadcast_kernel, blocks, threads, 0, kTensorCudaStream,
         d_x, d_pw, posRowStart, batch, seqLen, dModel);
-    cudaError_t err = cudaGetLastError();
+    cudaError_t err = jgpt_cuda_last_error();
     if (err != cudaSuccess) {
         fprintf(stderr, "addPositionEmbeddingGPUDeviceBuffers: %s\n", cudaGetErrorString(err));
     }
@@ -1702,9 +1822,9 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_addPositionEmbedding
             static_cast<long long>(batch) * static_cast<long long>(seqLen) * static_cast<long long>(dModel));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
-    add_position_embedding_broadcast_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(
+    JGPT_LAUNCH_RUST(add_position_embedding_broadcast_kernel, blocks, threads, 0, kTensorCudaStream,
         d_x, d_pw, 0, batch, seqLen, dModel);
-    cudaError_t err = cudaGetLastError();
+    cudaError_t err = jgpt_cuda_last_error();
     if (err != cudaSuccess) {
         fprintf(stderr, "addPositionEmbeddingGPUHostPosSlice: %s\n", cudaGetErrorString(err));
     }

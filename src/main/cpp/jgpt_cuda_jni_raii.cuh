@@ -220,6 +220,13 @@ struct JniDirectBufferScope {
 
 /* ========== Helpers ========== */
 
+static inline void jgpt_jni_throw_illegal_state(JNIEnv* env, const char* message) {
+    jclass exceptionClass = env->FindClass("java/lang/IllegalStateException");
+    if (exceptionClass != nullptr) {
+        env->ThrowNew(exceptionClass, message);
+    }
+}
+
 /** Проверить несколько JniFloatArrayScope; если хоть один nullptr — cleanup + return. */
 #define JGPT_JNI_CHECK_FLOAT_ARRAYS(...) \
     do { \

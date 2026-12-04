@@ -11,7 +11,8 @@ Set JGPT_ROOT to use a different checkout. PATH is relative to the project
 unless it is absolute.
 
 --check     Check input paths and print the run configuration.
---no-build  Use the existing build/libjgpt_cuda.so.
+--no-build  Do not rebuild CUDA. The default library and cubin are the
+            Rust kernels under /mnt/ssd250/jgpt-graph-ab.
 
 LM tokens are cached under data/cache/pretrain. JGPT_TOKEN_CACHE=0 uses
 the old in-memory loader. JGPT_LINUX_JAVA_MEM overrides the cached mode's -Xmx8g.
@@ -49,6 +50,11 @@ preset="$root/env/12L-768-pretrain.env"
 [[ -f "$preset" && -f pom.xml ]] || fail "Missing Maven project or preset: $preset"
 source "$preset"
 
+# This run uses the Rust cubin and the fused backward flags. The preset turns
+# decoder CUDA graphs on unless the variable is already set; keep them off.
+export JGPT_DECODER_LAYER_CUDA_GRAPH=0
+export JGPT_RUST_CUDA_CUBIN="${JGPT_RUST_CUDA_CUBIN:-/mnt/ssd250/jgpt-graph-ab/kernels.cubin}"
+
 [[ -d "$data_dir" ]] || fail "Corpus directory not found: $data_dir (copy the Windows corpus or pass --data-dir PATH)."
 data_dir="$(cd "$data_dir" && pwd)"
 sample="$(find "$data_dir" -type f -name '*.txt' -size +0c -print -quit)"
@@ -64,9 +70,20 @@ fi
 export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-25-openjdk-amd64}"
 [[ -x "$JAVA_HOME/bin/java" ]] || fail "Set JAVA_HOME to a JDK 25 installation."
 command -v mvn >/dev/null || fail "Maven is missing."
-export JGPT_CUDA_LIB="$root/build/libjgpt_cuda.so"
+if [[ -z "${JGPT_CUDA_LIB:-}" ]]; then
+    rust_cuda_lib="/mnt/ssd250/jgpt-graph-ab/lib/libjgpt_cuda.so"
+    if [[ -s "$rust_cuda_lib" ]]; then
+        export JGPT_CUDA_LIB="$rust_cuda_lib"
+    else
+        export JGPT_CUDA_LIB="$root/build/libjgpt_cuda.so"
+    fi
+fi
+if [[ "$JGPT_CUDA_LIB" != "$root/build/libjgpt_cuda.so" ]]; then
+    skip_build=1
+fi
 if (( skip_build )); then
     [[ -s "$JGPT_CUDA_LIB" ]] || fail "Missing CUDA library: $JGPT_CUDA_LIB"
+    [[ -s "$JGPT_RUST_CUDA_CUBIN" ]] || fail "Missing Rust cubin: $JGPT_RUST_CUDA_CUBIN"
 fi
 
 log_file="$root/training_12L_768.log"
@@ -81,9 +98,12 @@ elif [[ -n "${JGPT_LINUX_JAVA_MEM:-}" ]]; then
 fi
 printf '[12L-768] Corpus: %s\n[12L-768] Checkpoints: %s\n[12L-768] Tokenizer: %s\n[12L-768] Log: %s\n' \
     "$data_dir" "$checkpoints" "$tokenizer" "$log_file"
-printf '[12L-768] seq=%s batch=%s accum=%s dropout=%s loss=%s\n' \
-    "$JGPT_MAX_SEQ_LEN" "$JGPT_BATCH_SIZE" "$JGPT_ACCUMULATION_STEPS" "$JGPT_DROPOUT" "$JGPT_TRAIN_LOSS_MODE"
+printf '[12L-768] seq=%s batch=%s accum=%s dropout=%s loss=%s graph=%s\n' \
+    "$JGPT_MAX_SEQ_LEN" "$JGPT_BATCH_SIZE" "$JGPT_ACCUMULATION_STEPS" "$JGPT_DROPOUT" \
+    "$JGPT_TRAIN_LOSS_MODE" "$JGPT_DECODER_LAYER_CUDA_GRAPH"
 printf '[12L-768] token_cache=%s  Java memory=%s\n' "${JGPT_TOKEN_CACHE:-1}" "$JGPT_JAVA_MEM"
+printf '[12L-768] cuda=%s\n[12L-768] cubin=%s\n' "$JGPT_CUDA_LIB" "$JGPT_RUST_CUDA_CUBIN"
+printf '[12L-768] backward fusedFp16 rmsNormHalf directWeightGrad\n'
 (( ! check_only )) || exit 0
 
 if (( ! skip_build )); then
@@ -97,6 +117,11 @@ mvn -q compile dependency:build-classpath -DincludeScope=runtime "-Dmdep.outputF
 classpath="$root/target/classes:$(tr -d '\r\n' < "$classpath_file")"
 
 "$JAVA_HOME/bin/java" "$JGPT_JAVA_MEM" \
+    -Djgpt.cuda.lib="$JGPT_CUDA_LIB" \
+    -Djgpt.forward.qkvPacked=true \
+    -Djgpt.backward.fusedFp16=true \
+    -Djgpt.backward.rmsNormHalf=true \
+    -Djgpt.backward.directWeightGrad=true \
     --enable-native-access=ALL-UNNAMED \
     --sun-misc-unsafe-memory-access=allow \
     --add-modules=jdk.incubator.vector \

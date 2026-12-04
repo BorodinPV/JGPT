@@ -666,6 +666,360 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_matmulGPUDeviceExAh(
     }
 }
 
+#if defined(JGPT_ENABLE_RUST_KERNELS)
+#define JGPT_LAUNCH_RUST_BWD(kernel, signature, blocks, threads, ...) \
+    do { \
+        static CUkernel function = nullptr; \
+        static const auto lookup = jgpt_rust_kernel_lookup(#kernel, &function); \
+        jgpt_launch_rust_kernel(static_cast<signature>(nullptr), lookup, function, #kernel, \
+                blocks, threads, 0, kTensorCudaStream, __VA_ARGS__); \
+    } while (0)
+#endif
+
+JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_ops_TransformerBackward_fusedFp16BackwardAvailable(
+        JNIEnv*, jclass) {
+#if defined(JGPT_ENABLE_RUST_KERNELS)
+    return jgpt_rust_kernels_enabled() ? JNI_TRUE : JNI_FALSE;
+#else
+    return JNI_FALSE;
+#endif
+}
+
+static cublasStatus_t ffn_backward_gemm_reuse_half(
+        jlong dGrad, jlong dWeight, jlong dActivation, jlong dOut, jlong dDw,
+        jint rows, jint model, jint hidden, bool outputProjection, float beta, jlong dGateHalf, float betaDw = 0.f) {
+    if (!jgpt_device_fp16_gemm_enabled() || rows <= 0 || model <= 0 || hidden <= 0
+            || dGrad == 0 || dWeight == 0 || dActivation == 0 || dOut == 0 || dDw == 0) {
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    const size_t grad_count = (size_t) rows * (outputProjection ? model : hidden);
+    const size_t weight_count = (size_t) model * hidden;
+    const size_t act_count = (size_t) rows * (outputProjection ? hidden : model);
+    if (grad_count > INT_MAX || weight_count > INT_MAX || act_count > INT_MAX) {
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+
+    jgpt_cuda_ensure_stream();
+    const auto handle = get_cublas_handle();
+    if (handle == nullptr) return CUBLAS_STATUS_NOT_INITIALIZED;
+    __half* grad_h = nullptr;
+    __half* scratch = nullptr;
+    const size_t scratch_count = outputProjection ? std::max(weight_count, act_count) : weight_count;
+    if (!jgpt_dev_fp16_ensure_ab(grad_count, scratch_count, &grad_h, &scratch)) {
+        return CUBLAS_STATUS_ALLOC_FAILED;
+    }
+
+    const auto grad = reinterpret_cast<const float*>(static_cast<uintptr_t>(dGrad));
+    const auto weight = reinterpret_cast<const float*>(static_cast<uintptr_t>(dWeight));
+    const auto out = reinterpret_cast<float*>(static_cast<uintptr_t>(dOut));
+    const auto dw = reinterpret_cast<float*>(static_cast<uintptr_t>(dDw));
+    const auto convert = [](const float* src, __half* dst, size_t count) {
+        const int threads = jgpt_cuda_get_optimal_block_size();
+        const int blocks = static_cast<int>((count + threads - 1) / threads);
+        JGPT_LAUNCH_RUST(float_to_half_kernel, blocks, threads, 0, kTensorCudaStream,
+                src, dst, static_cast<int>(count));
+        return jgpt_cuda_last_error() == cudaSuccess;
+    };
+
+    if (!convert(grad, grad_h, grad_count)) return CUBLAS_STATUS_EXECUTION_FAILED;
+    const __half* weight_h = jgpt_fp16_weight_lookup(weight, weight_count);
+    if (weight_h == nullptr) {
+        if (!convert(weight, scratch, weight_count)) return CUBLAS_STATUS_EXECUTION_FAILED;
+        weight_h = scratch;
+    }
+    const auto status = jgpt_cublas_gemm_half_inputs(handle, CUBLAS_OP_N, CUBLAS_OP_T,
+            rows, outputProjection ? model : hidden, outputProjection ? hidden : model,
+            grad_h, weight_h, out, 1.f, beta);
+    if (status != CUBLAS_STATUS_SUCCESS) return status;
+
+    const __half* activation_h;
+    if (outputProjection) {
+        if (dGateHalf == 0) {
+            const auto activation = reinterpret_cast<const float*>(static_cast<uintptr_t>(dActivation));
+            if (!convert(activation, scratch, act_count)) return CUBLAS_STATUS_EXECUTION_FAILED;
+        } else {
+#if defined(JGPT_ENABLE_RUST_KERNELS)
+            if (!jgpt_rust_kernels_enabled()) return CUBLAS_STATUS_NOT_SUPPORTED;
+            const int threads = jgpt_cuda_get_optimal_block_size();
+            const int blocks = 1 + (static_cast<int>(act_count) - 1) / threads;
+            using Activation = void (*)(const __half*, const __half*, __half*, int);
+            JGPT_LAUNCH_RUST_BWD(swiglu_act_half_io_kernel, Activation, blocks, threads,
+                    reinterpret_cast<const __half*>(dActivation), reinterpret_cast<const __half*>(dGateHalf),
+                    scratch, static_cast<int>(act_count));
+            if (jgpt_cuda_last_error() != cudaSuccess) return CUBLAS_STATUS_EXECUTION_FAILED;
+#else
+            return CUBLAS_STATUS_NOT_SUPPORTED;
+#endif
+        }
+        activation_h = scratch;
+    } else {
+        activation_h = reinterpret_cast<const __half*>(static_cast<uintptr_t>(dActivation));
+    }
+    return jgpt_cublas_gemm_half_inputs(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            outputProjection ? hidden : model, rows, outputProjection ? model : hidden,
+            activation_h, grad_h, dw, 1.f, betaDw);
+}
+
+static cublasStatus_t ffn_swiglu_backward_half(
+        jlong dUpstream, jlong dHidden, jlong dGate,
+        jlong dGradHiddenHalf, jlong dGradGateHalf, jlong dW1, jlong dW3, jlong dXNormHalf,
+        jlong dXGrad, jlong dGradW1, jlong dGradW3, jint rows, jint model, jint hidden, bool halfInputs,
+        float betaDw1 = 0.f, float betaDw3 = 0.f) {
+#if defined(JGPT_ENABLE_RUST_KERNELS)
+    if (!jgpt_rust_kernels_enabled() || !jgpt_device_fp16_gemm_enabled()) {
+        return CUBLAS_STATUS_NOT_SUPPORTED;
+    }
+    if (rows <= 0 || model <= 0 || hidden <= 0 || dUpstream == 0 || dHidden == 0
+            || dGate == 0 || dGradHiddenHalf == 0 || dGradGateHalf == 0 || dW1 == 0 || dW3 == 0
+            || dXNormHalf == 0 || dXGrad == 0 || dGradW1 == 0 || dGradW3 == 0) {
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    const size_t count = (size_t) rows * hidden;
+    const size_t weight_count = (size_t) model * hidden;
+    if (count > INT_MAX || weight_count > INT_MAX) return CUBLAS_STATUS_INVALID_VALUE;
+
+    jgpt_cuda_ensure_stream();
+    const auto handle = get_cublas_handle();
+    if (handle == nullptr) return CUBLAS_STATUS_NOT_INITIALIZED;
+
+    const auto upstream = reinterpret_cast<const float*>(static_cast<uintptr_t>(dUpstream));
+    const auto dh = reinterpret_cast<__half*>(dGradHiddenHalf);
+    const auto dg = reinterpret_cast<__half*>(dGradGateHalf);
+    const auto norm = reinterpret_cast<const __half*>(dXNormHalf);
+    const auto dx = reinterpret_cast<float*>(dXGrad);
+    const int threads = jgpt_cuda_get_optimal_block_size();
+    const int blocks = 1 + (static_cast<int>(count) - 1) / threads;
+    if (halfInputs) {
+        using HalfInput = void (*)(const float*, const __half*, const __half*, __half*, __half*, int);
+        JGPT_LAUNCH_RUST_BWD(swiglu_bwd_half_io_kernel, HalfInput, blocks, threads,
+                upstream, reinterpret_cast<const __half*>(dHidden), reinterpret_cast<const __half*>(dGate),
+                dh, dg, static_cast<int>(count));
+    } else {
+        using FloatInput = void (*)(const float*, const float*, const float*, __half*, __half*, int);
+        JGPT_LAUNCH_RUST_BWD(swiglu_bwd_overwrite_half_kernel, FloatInput, blocks, threads,
+                upstream, reinterpret_cast<const float*>(dHidden), reinterpret_cast<const float*>(dGate),
+                dh, dg, static_cast<int>(count));
+    }
+    if (jgpt_cuda_last_error() != cudaSuccess) return CUBLAS_STATUS_EXECUTION_FAILED;
+
+    const auto apply_branch = [&](const __half* grad, jlong dWeight, jlong dDw, float beta, float betaDw) {
+        const auto weight = reinterpret_cast<const float*>(static_cast<uintptr_t>(dWeight));
+        const auto dw = reinterpret_cast<float*>(static_cast<uintptr_t>(dDw));
+        const __half* weight_h = jgpt_fp16_weight_lookup(weight, weight_count);
+        if (weight_h == nullptr) {
+            if (!tl_dev_fp16_Bh.grow_to_fit(weight_count * sizeof(__half))) {
+                return CUBLAS_STATUS_ALLOC_FAILED;
+            }
+            const auto scratch = static_cast<__half*>(tl_dev_fp16_Bh.ptr);
+            const int cast_blocks = static_cast<int>((weight_count + threads - 1) / threads);
+            JGPT_LAUNCH_RUST(float_to_half_kernel, cast_blocks, threads, 0, kTensorCudaStream,
+                    weight, scratch, static_cast<int>(weight_count));
+            if (jgpt_cuda_last_error() != cudaSuccess) return CUBLAS_STATUS_EXECUTION_FAILED;
+            weight_h = scratch;
+        }
+        const auto status = jgpt_cublas_gemm_half_inputs(handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                rows, hidden, model, grad, weight_h, dx, 1.f, beta);
+        if (status != CUBLAS_STATUS_SUCCESS) return status;
+        return jgpt_cublas_gemm_half_inputs(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                model, rows, hidden, norm, grad, dw, 1.f, betaDw);
+    };
+    const auto status = apply_branch(dh, dW1, dGradW1, 0.f, betaDw1);
+    if (status != CUBLAS_STATUS_SUCCESS) return status;
+    return apply_branch(dg, dW3, dGradW3, 1.f, betaDw3);
+#else
+    return CUBLAS_STATUS_NOT_SUPPORTED;
+#endif
+}
+JNIEXPORT jint JNICALL Java_com_veles_llm_jgpt_ops_TransformerBackward_ffnBackwardGemmReuseHalf(
+        JNIEnv*, jclass, jlong dGrad, jlong dWeight, jlong dActivation, jlong dOut, jlong dDw,
+        jint rows, jint model, jint hidden, jboolean outputProjection, jfloat beta) {
+    return ffn_backward_gemm_reuse_half(
+            dGrad, dWeight, dActivation, dOut, dDw, rows, model, hidden, outputProjection, beta, 0);
+}
+
+JNIEXPORT jint JNICALL Java_com_veles_llm_jgpt_ops_TransformerBackward_ffnSwiGluBackwardHalf(
+        JNIEnv*, jclass, jlong dUpstream, jlong dHidden, jlong dGate,
+        jlong dGradHiddenHalf, jlong dGradGateHalf, jlong dW1, jlong dW3, jlong dXNormHalf,
+        jlong dXGrad, jlong dGradW1, jlong dGradW3, jint rows, jint model, jint hidden) {
+    return ffn_swiglu_backward_half(dUpstream, dHidden, dGate, dGradHiddenHalf, dGradGateHalf,
+            dW1, dW3, dXNormHalf, dXGrad, dGradW1, dGradW3, rows, model, hidden, false);
+}
+
+static cublasStatus_t ffn_backward_fp16(
+        jlong dGrad, jlong dH, jlong dGate, jlong dNorm,
+        jlong dW1, jlong dW2, jlong dW3, jlong dHActGrad, jlong dHiddenGrad, jlong dGateGrad,
+        jlong dX, jlong dGradW1, jlong dGradW2, jlong dGradW3, jint rows, jint model, jint hidden,
+        float betaDw1, float betaDw2, float betaDw3) {
+    if (dGate == 0) return CUBLAS_STATUS_INVALID_VALUE;
+    const auto status = ffn_backward_gemm_reuse_half(
+            dGrad, dW2, dH, dHActGrad, dGradW2, rows, model, hidden, true, 0.f, dGate, betaDw2);
+    if (status != CUBLAS_STATUS_SUCCESS) return status;
+    return ffn_swiglu_backward_half(
+            dHActGrad, dH, dGate, dHiddenGrad, dGateGrad,
+            dW1, dW3, dNorm, dX, dGradW1, dGradW3, rows, model, hidden, true, betaDw1, betaDw3);
+}
+
+JNIEXPORT jint JNICALL Java_com_veles_llm_jgpt_ops_TransformerBackward_ffnBackwardFp16(
+        JNIEnv*, jclass, jlong dGrad, jlong dH, jlong dGate, jlong dNorm,
+        jlong dW1, jlong dW2, jlong dW3, jlong dHActGrad, jlong dHiddenGrad, jlong dGateGrad,
+        jlong dX, jlong dGradW1, jlong dGradW2, jlong dGradW3, jint rows, jint model, jint hidden) {
+    return ffn_backward_fp16(dGrad, dH, dGate, dNorm, dW1, dW2, dW3, dHActGrad, dHiddenGrad, dGateGrad,
+            dX, dGradW1, dGradW2, dGradW3, rows, model, hidden, 0.f, 0.f, 0.f);
+}
+
+JNIEXPORT jint JNICALL Java_com_veles_llm_jgpt_ops_TransformerBackward_ffnBackwardFp16Accumulate(
+        JNIEnv*, jclass, jlong dGrad, jlong dH, jlong dGate, jlong dNorm,
+        jlong dW1, jlong dW2, jlong dW3, jlong dHActGrad, jlong dHiddenGrad, jlong dGateGrad,
+        jlong dX, jlong dGradW1, jlong dGradW2, jlong dGradW3, jint rows, jint model, jint hidden,
+        jfloat betaDw1, jfloat betaDw2, jfloat betaDw3) {
+    return ffn_backward_fp16(dGrad, dH, dGate, dNorm, dW1, dW2, dW3, dHActGrad, dHiddenGrad, dGateGrad,
+            dX, dGradW1, dGradW2, dGradW3, rows, model, hidden, betaDw1, betaDw2, betaDw3);
+}
+
+#if defined(JGPT_ENABLE_RUST_KERNELS)
+static int backward_attention_plane64(int batch, int seq, int heads) {
+    if (batch <= 0 || seq <= 0 || heads <= 0 || heads > INT_MAX / 64) return 0;
+    const long long rows = static_cast<long long>(batch) * seq;
+    const int model = heads * 64;
+    return rows <= INT_MAX / model ? static_cast<int>(rows) * model : 0;
+}
+#endif
+
+JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_ops_TransformerBackward_splitAttentionGradFp16(
+        JNIEnv*, jclass, jlong src, jlong dst, jint batch, jint seq, jint heads) {
+#if defined(JGPT_ENABLE_RUST_KERNELS)
+    const int count = backward_attention_plane64(batch, seq, heads);
+    if (!jgpt_rust_kernels_enabled() || count == 0 || src == 0 || dst == 0) return JNI_FALSE;
+    jgpt_cuda_ensure_stream();
+    const int threads = jgpt_cuda_get_optimal_block_size();
+    const int blocks = 1 + (count - 1) / threads;
+    using Split = void (*)(const float*, __half*, int, int, int);
+    JGPT_LAUNCH_RUST_BWD(split_heads_cast_half64_kernel, Split, blocks, threads,
+            reinterpret_cast<const float*>(src), reinterpret_cast<__half*>(dst), batch, seq, heads);
+    return jgpt_cuda_last_error() == cudaSuccess ? JNI_TRUE : JNI_FALSE;
+#else
+    return JNI_FALSE;
+#endif
+}
+
+static cublasStatus_t attention_qkv_backward_fp16(
+        jlong dQ, jlong dK, jlong dV, jlong dNorm,
+        jlong dWq, jlong dWk, jlong dWv, jlong dX, jlong dGradWq, jlong dGradWk, jlong dGradWv,
+        jint batch, jint seq, jint heads, float betaDwq, float betaDwk, float betaDwv,
+        jlong dConcat, jlong dGradOut, jlong dGradWo, float betaDwo) {
+#if defined(JGPT_ENABLE_RUST_KERNELS)
+    const int count = backward_attention_plane64(batch, seq, heads);
+    if (!jgpt_rust_kernels_enabled() || !jgpt_device_fp16_gemm_enabled()) return CUBLAS_STATUS_NOT_SUPPORTED;
+    if (count == 0 || dQ == 0 || dK == 0 || dV == 0 || dNorm == 0 || dX == 0
+            || dWq == 0 || dWk == 0 || dWv == 0 || dGradWq == 0 || dGradWk == 0 || dGradWv == 0) {
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    const int model = heads * 64;
+    const int rows = count / model;
+    const size_t weight_count = static_cast<size_t>(model) * model;
+    if (weight_count > INT_MAX) return CUBLAS_STATUS_INVALID_VALUE;
+    jgpt_cuda_ensure_stream();
+    const auto handle = get_cublas_handle();
+    if (handle == nullptr) return CUBLAS_STATUS_NOT_INITIALIZED;
+    __half* grad = nullptr;
+    __half* scratch = nullptr;
+    if (!jgpt_dev_fp16_ensure_ab(count, weight_count, &grad, &scratch)) return CUBLAS_STATUS_ALLOC_FAILED;
+    const auto norm = reinterpret_cast<const __half*>(dNorm);
+    const auto dx = reinterpret_cast<float*>(dX);
+    const int threads = jgpt_cuda_get_optimal_block_size();
+    const auto apply_branch = [&](jlong dHeads, jlong dWeight, jlong dWeightGrad, bool rotate, float beta, float betaDw) {
+        using Concat = void (*)(const __half*, __half*, int, int, int);
+        const auto src = reinterpret_cast<const __half*>(dHeads);
+        if (rotate) {
+            const int blocks = 1 + (count / 2 - 1) / threads;
+            JGPT_LAUNCH_RUST_BWD(rope_concat_heads_half64_kernel, Concat, blocks, threads,
+                    src, grad, batch, seq, heads);
+        } else {
+            const int blocks = 1 + (count - 1) / threads;
+            JGPT_LAUNCH_RUST_BWD(concat_heads_half64_kernel, Concat, blocks, threads,
+                    src, grad, batch, seq, heads);
+        }
+        if (jgpt_cuda_last_error() != cudaSuccess) return CUBLAS_STATUS_EXECUTION_FAILED;
+        const auto weight = reinterpret_cast<const float*>(dWeight);
+        const __half* weight_h = jgpt_fp16_weight_lookup(weight, weight_count);
+        if (weight_h == nullptr) {
+            launch_float_to_half_n(weight, scratch, weight_count);
+            if (jgpt_cuda_last_error() != cudaSuccess) return CUBLAS_STATUS_EXECUTION_FAILED;
+            weight_h = scratch;
+        }
+        const auto status = jgpt_cublas_gemm_half_inputs(handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                rows, model, model, grad, weight_h, dx, 1.f, beta);
+        if (status != CUBLAS_STATUS_SUCCESS) return status;
+        return jgpt_cublas_gemm_half_inputs(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                model, rows, model, norm, grad, reinterpret_cast<float*>(dWeightGrad), 1.f, betaDw);
+    };
+    auto status = apply_branch(dQ, dWq, dGradWq, true, 0.f, betaDwq);
+    if (status != CUBLAS_STATUS_SUCCESS) return status;
+    status = apply_branch(dK, dWk, dGradWk, true, 1.f, betaDwk);
+    if (status != CUBLAS_STATUS_SUCCESS) return status;
+    status = apply_branch(dV, dWv, dGradWv, false, 1.f, betaDwv);
+    if (status != CUBLAS_STATUS_SUCCESS || dGradWo == 0) return status;
+    status = jgpt_cublas_device_gemm_rowmajor_ah(handle, 1, 0, model, rows, model,
+            reinterpret_cast<const __half*>(dConcat), reinterpret_cast<const float*>(dGradOut),
+            reinterpret_cast<float*>(dGradWo), 1.f, betaDwo);
+    if (jgpt_cuda_last_error() != cudaSuccess) return CUBLAS_STATUS_EXECUTION_FAILED;
+    return status;
+#else
+    return CUBLAS_STATUS_NOT_SUPPORTED;
+#endif
+}
+
+JNIEXPORT jint JNICALL Java_com_veles_llm_jgpt_ops_TransformerBackward_attentionQkvBackwardFp16(
+        JNIEnv*, jclass, jlong dQ, jlong dK, jlong dV, jlong dNorm,
+        jlong dWq, jlong dWk, jlong dWv, jlong dX, jlong dGradWq, jlong dGradWk, jlong dGradWv,
+        jint batch, jint seq, jint heads) {
+    return attention_qkv_backward_fp16(dQ, dK, dV, dNorm, dWq, dWk, dWv, dX, dGradWq, dGradWk, dGradWv,
+            batch, seq, heads, 0.f, 0.f, 0.f, 0, 0, 0, 0.f);
+}
+
+JNIEXPORT jint JNICALL Java_com_veles_llm_jgpt_ops_TransformerBackward_attentionQkvBackwardFp16Accumulate(
+        JNIEnv*, jclass, jlong dQ, jlong dK, jlong dV, jlong dNorm,
+        jlong dWq, jlong dWk, jlong dWv, jlong dX, jlong dGradWq, jlong dGradWk, jlong dGradWv,
+        jint batch, jint seq, jint heads, jfloat betaDwq, jfloat betaDwk, jfloat betaDwv,
+        jlong dConcat, jlong dGradOut, jlong dGradWo, jfloat betaDwo) {
+    if (dConcat == 0 || dGradOut == 0 || dGradWo == 0) return CUBLAS_STATUS_INVALID_VALUE;
+    return attention_qkv_backward_fp16(dQ, dK, dV, dNorm, dWq, dWk, dWv, dX, dGradWq, dGradWk, dGradWv,
+            batch, seq, heads, betaDwq, betaDwk, betaDwv, dConcat, dGradOut, dGradWo, betaDwo);
+}
+
+JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_ops_TransformerBackward_rmsNormBackwardHalf(
+        JNIEnv*, jclass, jlong dGrad, jlong dInputHalf, jlong dGamma, jfloat eps, jlong dOutput,
+        jlong dGammaGrad, jlong dResidual, jint rows, jint width, jboolean residualAfterNorm) {
+#if defined(JGPT_ENABLE_RUST_KERNELS)
+    if (!jgpt_rust_kernels_enabled() || rows <= 0 || width <= 0 || dGrad == 0 || dInputHalf == 0
+            || dGamma == 0 || dOutput == 0 || dGammaGrad == 0 || dResidual == 0) {
+        return JNI_FALSE;
+    }
+    jgpt_cuda_ensure_stream();
+    constexpr int threads = 256;
+    constexpr int shared = threads / 32 * sizeof(float);
+    constexpr const char* name = "rms_norm_bwd_half_residual_kernel";
+    static CUkernel kernel = nullptr;
+    static const auto lookup = jgpt_rust_kernel_lookup(name, &kernel);
+    using NormBackward = void (*)(const float*, const __half*, const float*, float,
+            float*, float*, const float*, int, int, int);
+    jgpt_launch_rust_kernel(static_cast<NormBackward>(nullptr), lookup, kernel, name,
+            rows, threads, shared, kTensorCudaStream,
+            reinterpret_cast<const float*>(dGrad), reinterpret_cast<const __half*>(dInputHalf),
+            reinterpret_cast<const float*>(dGamma), eps, reinterpret_cast<float*>(dOutput),
+            reinterpret_cast<float*>(dGammaGrad), reinterpret_cast<const float*>(dResidual),
+            rows, width, residualAfterNorm == JNI_TRUE ? 1 : 0);
+    return jgpt_cuda_last_error() == cudaSuccess ? JNI_TRUE : JNI_FALSE;
+#else
+    return JNI_FALSE;
+#endif
+}
+
+#if defined(JGPT_ENABLE_RUST_KERNELS)
+#undef JGPT_LAUNCH_RUST_BWD
+#endif
+
+
 JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_ensureStridedBatchedPackScratch0(
     JNIEnv* env,
     jclass clazz,
@@ -776,62 +1130,42 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_decoderGraphPrewarmD
     }
 }
 
-JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_matmulGpuDeviceQkvProjections0(
-    JNIEnv* env, jclass clazz,
-    jlong dXnorm,
-    jlong dWq,
-    jlong dWk,
-    jlong dWv,
-    jlong dQ,
-    jlong dK,
-    jlong dV,
-    jint M,
-    jint K,
-    jint N) {
-    (void) (env);
-    (void) (clazz);
-    if (M <= 0 || K <= 0 || N <= 0) {
-        return;
-    }
-    if (dXnorm == 0 || dWq == 0 || dWk == 0 || dWv == 0 || dQ == 0 || dK == 0 || dV == 0) {
-        return;
+static float* qkv_write_pack(jlong dXnorm, jlong dWq, jlong dWk, jlong dWv, int M, int K, int N) {
+    if (M <= 0 || K <= 0 || N <= 0 || dXnorm == 0 || dWq == 0 || dWk == 0 || dWv == 0) {
+        return nullptr;
     }
     jgpt_cuda_ensure_stream();
     const float* x = reinterpret_cast<const float*>(static_cast<uintptr_t>(dXnorm));
     const float* wq = reinterpret_cast<const float*>(static_cast<uintptr_t>(dWq));
     const float* wk = reinterpret_cast<const float*>(static_cast<uintptr_t>(dWk));
     const float* wv = reinterpret_cast<const float*>(static_cast<uintptr_t>(dWv));
-    float* q = reinterpret_cast<float*>(static_cast<uintptr_t>(dQ));
-    float* kout = reinterpret_cast<float*>(static_cast<uintptr_t>(dK));
-    float* v = reinterpret_cast<float*>(static_cast<uintptr_t>(dV));
-
     const long long kn = (long long) K * (long long) N;
     const long long mn = (long long) M * (long long) N;
     if (kn > INT_MAX / 3 || mn > INT_MAX / 3) {
         fprintf(stderr, "matmulGpuDeviceQkvProjections0: size overflow\n");
-        return;
+        return nullptr;
     }
     if (!shared_x_strided_batched_packs_ensure(3LL * kn, 3LL * mn)) {
         fprintf(stderr, "matmulGpuDeviceQkvProjections0: pack scratch allocation failed\n");
-        return;
+        return nullptr;
     }
 
     float* wPack = jgpt_qkv_w_pack_ptr();
     float* cPack = jgpt_qkv_c_pack_ptr();
-    CUDA_CHECK_VOID(cudaMemcpyAsync(
-            wPack, wq, static_cast<size_t>(kn) * sizeof(float), cudaMemcpyDeviceToDevice, kTensorCudaStream));
-    CUDA_CHECK_VOID(cudaMemcpyAsync(
+    CUDA_CHECK_RV(cudaMemcpyAsync(
+            wPack, wq, static_cast<size_t>(kn) * sizeof(float), cudaMemcpyDeviceToDevice, kTensorCudaStream), nullptr);
+    CUDA_CHECK_RV(cudaMemcpyAsync(
             wPack + kn,
             wk,
             static_cast<size_t>(kn) * sizeof(float),
             cudaMemcpyDeviceToDevice,
-            kTensorCudaStream));
-    CUDA_CHECK_VOID(cudaMemcpyAsync(
+            kTensorCudaStream), nullptr);
+    CUDA_CHECK_RV(cudaMemcpyAsync(
             wPack + 2LL * kn,
             wv,
             static_cast<size_t>(kn) * sizeof(float),
             cudaMemcpyDeviceToDevice,
-            kTensorCudaStream));
+            kTensorCudaStream), nullptr);
 
     const float alpha = 1.0f;
     const float beta = 0.0f;
@@ -839,7 +1173,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_matmulGpuDeviceQkvPr
     cublasHandle_t handle = get_cublas_handle();
     if (handle == nullptr) {
         fprintf(stderr, "matmulGpuDeviceQkvProjections0: cuBLAS handle unavailable\n");
-        return;
+        return nullptr;
     }
     cublasStatus_t st = jgpt_cublas_device_gemm_strided_colmajor(
             handle,
@@ -862,55 +1196,71 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_matmulGpuDeviceQkvPr
             beta);
     if (st != CUBLAS_STATUS_SUCCESS) {
         fprintf(stderr, "cuBLAS SgemmStridedBatched (QKV device) error: status %d\n", (int) st);
-        return;
+        return nullptr;
     }
-
-    CUDA_CHECK_VOID(cudaMemcpyAsync(q, cPack, static_cast<size_t>(mn) * sizeof(float), cudaMemcpyDeviceToDevice, kTensorCudaStream));
-    CUDA_CHECK_VOID(cudaMemcpyAsync(
-            kout,
-            cPack + mn,
-            static_cast<size_t>(mn) * sizeof(float),
-            cudaMemcpyDeviceToDevice,
-            kTensorCudaStream));
-    CUDA_CHECK_VOID(cudaMemcpyAsync(
-            v,
-            cPack + 2LL * mn,
-            static_cast<size_t>(mn) * sizeof(float),
-            cudaMemcpyDeviceToDevice,
-            kTensorCudaStream));
+    return cPack;
 }
 
-extern "C" int jgpt_cuda_ffn_w1w3_strided_batched_device(
-    float* xnorm,
-    const float* w1,
-    const float* w3,
-    float* h1,
-    float* gate,
-    int M,
-    int K,
-    int N) {
-    if (M <= 0 || K <= 0 || N <= 0 || xnorm == nullptr || w1 == nullptr || w3 == nullptr || h1 == nullptr
-            || gate == nullptr) {
-        return 0;
+JNIEXPORT jlong JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_qkvProjectPackGPUDevice(
+        JNIEnv*, jclass, jlong dXnorm, jlong dWq, jlong dWk, jlong dWv, jint rows, jint dModel) {
+    const float* pack = qkv_write_pack(dXnorm, dWq, dWk, dWv, rows, dModel, dModel);
+    return static_cast<jlong>(reinterpret_cast<uintptr_t>(pack));
+}
+
+static bool qkv_copy_pack_to_outputs(const float* pack, jlong dQ, jlong dK, jlong dV, int plane) {
+    float* q = reinterpret_cast<float*>(static_cast<uintptr_t>(dQ));
+    float* k = reinterpret_cast<float*>(static_cast<uintptr_t>(dK));
+    float* v = reinterpret_cast<float*>(static_cast<uintptr_t>(dV));
+    const size_t bytes = static_cast<size_t>(plane) * sizeof(float);
+    CUDA_CHECK_RV(cudaMemcpyAsync(q, pack, bytes, cudaMemcpyDeviceToDevice, kTensorCudaStream), false);
+    CUDA_CHECK_RV(cudaMemcpyAsync(k, pack + plane, bytes, cudaMemcpyDeviceToDevice, kTensorCudaStream), false);
+    CUDA_CHECK_RV(cudaMemcpyAsync(v, pack + 2 * plane, bytes, cudaMemcpyDeviceToDevice, kTensorCudaStream), false);
+    return true;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_qkvCopyPackGPUDevice(
+        JNIEnv*, jclass, jlong dPack, jlong dQ, jlong dK, jlong dV, jint plane) {
+    if (dPack == 0 || dQ == 0 || dK == 0 || dV == 0 || plane <= 0 || plane > INT_MAX / 3) {
+        return JNI_FALSE;
+    }
+    const float* pack = reinterpret_cast<const float*>(static_cast<uintptr_t>(dPack));
+    return qkv_copy_pack_to_outputs(pack, dQ, dK, dV, plane) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_matmulGpuDeviceQkvProjections0(
+        JNIEnv*, jclass, jlong dXnorm, jlong dWq, jlong dWk, jlong dWv,
+        jlong dQ, jlong dK, jlong dV, jint M, jint K, jint N) {
+    if (dQ == 0 || dK == 0 || dV == 0) {
+        return;
+    }
+    const float* cPack = qkv_write_pack(dXnorm, dWq, dWk, dWv, M, K, N);
+    if (cPack != nullptr) {
+        (void) qkv_copy_pack_to_outputs(cPack, dQ, dK, dV, M * N);
+    }
+}
+
+static float* ffn_w1w3_write_pack(float* xnorm, const float* w1, const float* w3, int M, int K, int N) {
+    if (M <= 0 || K <= 0 || N <= 0 || xnorm == nullptr || w1 == nullptr || w3 == nullptr) {
+        return nullptr;
     }
     jgpt_cuda_ensure_stream();
 
     const long long kn = (long long) K * (long long) N;
     const long long mn = (long long) M * (long long) N;
     if (kn > INT_MAX / 2 || mn > INT_MAX / 2) {
-        fprintf(stderr, "jgpt_cuda_ffn_w1w3_strided_batched_device: size overflow\n");
-        return 0;
+        fprintf(stderr, "ffn_w1w3_write_pack: size overflow\n");
+        return nullptr;
     }
     if (!shared_x_strided_batched_packs_ensure(2LL * kn, 2LL * mn)) {
-        fprintf(stderr, "jgpt_cuda_ffn_w1w3_strided_batched_device: pack scratch allocation failed\n");
-        return 0;
+        fprintf(stderr, "ffn_w1w3_write_pack: pack scratch allocation failed\n");
+        return nullptr;
     }
 
     auto memcpy_ok = [](cudaError_t e) {
         if (e == cudaSuccess) {
             return true;
         }
-        fprintf(stderr, "jgpt_cuda_ffn_w1w3_strided_batched_device: %s\n", cudaGetErrorString(e));
+        fprintf(stderr, "ffn_w1w3_write_pack: %s\n", cudaGetErrorString(e));
         return false;
     };
     float* wPack = jgpt_qkv_w_pack_ptr();
@@ -921,7 +1271,7 @@ extern "C" int jgpt_cuda_ffn_w1w3_strided_batched_device(
                 static_cast<size_t>(kn) * sizeof(float),
                 cudaMemcpyDeviceToDevice,
                 kTensorCudaStream))) {
-        return 0;
+        return nullptr;
     }
     if (!memcpy_ok(cudaMemcpyAsync(
                 wPack + kn,
@@ -929,15 +1279,15 @@ extern "C" int jgpt_cuda_ffn_w1w3_strided_batched_device(
                 static_cast<size_t>(kn) * sizeof(float),
                 cudaMemcpyDeviceToDevice,
                 kTensorCudaStream))) {
-        return 0;
+        return nullptr;
     }
 
     const float alpha = 1.0f;
     const float beta = 0.0f;
     cublasHandle_t handle = get_cublas_handle();
     if (handle == nullptr) {
-        fprintf(stderr, "jgpt_cuda_ffn_w1w3_strided_batched_device: cuBLAS handle unavailable\n");
-        return 0;
+        fprintf(stderr, "ffn_w1w3_write_pack: cuBLAS handle unavailable\n");
+        return nullptr;
     }
     cublasStatus_t st = jgpt_cublas_device_gemm_strided_colmajor(
             handle,
@@ -960,9 +1310,35 @@ extern "C" int jgpt_cuda_ffn_w1w3_strided_batched_device(
             beta);
     if (st != CUBLAS_STATUS_SUCCESS) {
         fprintf(stderr, "cuBLAS SgemmStridedBatched (FFN W1+W3 device) error: status %d\n", (int) st);
+        return nullptr;
+    }
+    return cPack;
+}
+
+int jgpt_cuda_ffn_w1w3_strided_batched_device(
+    float* xnorm,
+    const float* w1,
+    const float* w3,
+    float* h1,
+    float* gate,
+    int M,
+    int K,
+    int N) {
+    if (h1 == nullptr || gate == nullptr) {
         return 0;
     }
-
+    float* cPack = ffn_w1w3_write_pack(xnorm, w1, w3, M, K, N);
+    if (cPack == nullptr) {
+        return 0;
+    }
+    const long long mn = (long long) M * (long long) N;
+    auto memcpy_ok = [](cudaError_t e) {
+        if (e == cudaSuccess) {
+            return true;
+        }
+        fprintf(stderr, "jgpt_cuda_ffn_w1w3_strided_batched_device: %s\n", cudaGetErrorString(e));
+        return false;
+    };
     if (!memcpy_ok(cudaMemcpyAsync(
                 h1,
                 cPack,
@@ -989,6 +1365,11 @@ extern "C" int jgpt_cuda_ffn_w1w3_strided_batched_device(
     return 1;
 }
 
+float* jgpt_cuda_ffn_w1w3_strided_batched_pack(
+    float* xnorm, const float* w1, const float* w3, int M, int K, int N) {
+    return ffn_w1w3_write_pack(xnorm, w1, w3, M, K, N);
+}
+
 JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_matmulGpuDeviceFfnW1W3Projections0(
     JNIEnv* env,
     jclass clazz,
@@ -1000,7 +1381,6 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_matmulGpuDeviceFfnW1
     jint M,
     jint K,
     jint N) {
-    (void) env;
     (void) clazz;
     if (dXnorm == 0 || dW1 == 0 || dW3 == 0 || dH1 == 0 || dGate == 0) {
         return;
@@ -1010,7 +1390,9 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_matmulGpuDeviceFfnW1
     const float* w3 = reinterpret_cast<const float*>(static_cast<uintptr_t>(dW3));
     float* h1 = reinterpret_cast<float*>(static_cast<uintptr_t>(dH1));
     float* gate = reinterpret_cast<float*>(static_cast<uintptr_t>(dGate));
-    (void) jgpt_cuda_ffn_w1w3_strided_batched_device(x, w1, w3, h1, gate, M, K, N);
+    if (jgpt_cuda_ffn_w1w3_strided_batched_device(x, w1, w3, h1, gate, M, K, N) != 1) {
+        jgpt_jni_throw_illegal_state(env, "FFN W1/W3 projection failed");
+    }
 }
 
 JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_registerFp16Weight(

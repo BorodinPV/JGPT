@@ -25,6 +25,12 @@ import org.slf4j.LoggerFactory;
  * и сбрасывается в {@code 0f} перед JNI (см. {@link TensorOpsGpuCrossEntropyHost}).
  */
 public final class TensorOpsGPU {
+    /** Borrowed Q/K/V planes. Enqueue all reads before the next projection reuses the native pack. */
+    public static native long qkvProjectPackGPUDevice(
+            long dXnorm, long dWq, long dWk, long dWv, int rows, int dModel);
+
+    public static native boolean qkvCopyPackGPUDevice(long pack, long q, long k, long v, int plane);
+
     /** Optional persistent FP16 mirror of a model's FP32 matrix. Register before graph capture. */
     public static native boolean registerFp16Weight(long pointer, long count);
     public static native void refreshFp16Weight(long pointer);
@@ -662,6 +668,11 @@ public final class TensorOpsGPU {
             int vocab,
             boolean useFp16Rms);
 
+    /** Fused LM head with mandatory output of the normalized activations for backward. */
+    static native boolean rmsNormMatmulLmHeadWithNormGPUDevice(
+            long dX, long dGamma, float eps, long dNormOut, long dW, long dLogits,
+            int rows, int dModel, int vocab);
+
     /**
      * Один JNI: второй RMSNorm по строкам + strided batched {@code norm·W1}, {@code norm·W3} (как {@link
      * #matmulGpuDeviceFfnW1W3Projections} после {@link #rmsNormGpuDevice}).
@@ -693,6 +704,34 @@ public final class TensorOpsGPU {
     public static native void sumColumnsGPUDevice(long dSrc, long dDst, int M, int N, float beta);
 
     public static native void splitHeadsGPUDevice(long dSrc, long dDst, int batch, int seqLen, int dModel, int numHeads);
+
+    /**
+     * RMSNorm и W1/W3 в cPack без копий H1/Gate. Возвращает device-указатель H1; Gate = H1 + rows * dIntermediate
+     * float. 0, если GEMM не удался. Указатель живёт до следующего strided GEMM.
+     */
+    public static native long rmsNormFfnW1W3PackGPUDevice(
+            long dX, long dGamma, float eps, long dNormOut, long dW1, long dW3,
+            int rows, int dModel, int dIntermediate);
+
+    /** Как {@link #rmsNormFfnW1W3PackGPUDevice}, но вход уже нормализован. */
+    public static native long ffnW1W3PackGPUDevice(
+            long dXnorm, long dW1, long dW3, int rows, int dModel, int dIntermediate);
+
+    /** Planar FP32 Q или K, d_head = 64 → головы FP16 с RoPE. false, если ядра нет в cubin. */
+    public static native boolean splitRopeHalf64GPUDevice(
+            long src, long dstHalf, int batch, int seq, int heads, int positionBase);
+
+    /** Planar FP32 V, d_head = 64 → головы FP16 без поворота. */
+    public static native boolean splitHalf64GPUDevice(long src, long dstHalf, int batch, int seq, int heads);
+
+    /** Q и K со слиянием RoPE, V только перекладка. false, если любой запуск не удался. */
+    public static boolean packQkvHalf64(
+            long q, long k, long v, long qHalf, long kHalf, long vHalf,
+            int batch, int seq, int heads, int positionBase) {
+        return splitRopeHalf64GPUDevice(q, qHalf, batch, seq, heads, positionBase)
+                && splitRopeHalf64GPUDevice(k, kHalf, batch, seq, heads, positionBase)
+                && splitHalf64GPUDevice(v, vHalf, batch, seq, heads);
+    }
 
     public static native void concatHeadsGPUDevice(long dSrc, long dDst, int batch, int numHeads, int seqLen, int dHead);
 

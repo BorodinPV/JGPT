@@ -30,6 +30,7 @@ import jdk.incubator.vector.VectorSpecies;
 public final class TensorOps {
 
     private static final Logger log = LoggerFactory.getLogger(TensorOps.class);
+    private static final boolean QKV_PACKED = Boolean.getBoolean("jgpt.forward.qkvPacked");
 
     /**
      * H2D маски attention с Java heap недопустим внутри {@code cudaStreamBeginCapture} — граф необходимо строить с уже
@@ -173,6 +174,36 @@ public final class TensorOps {
             TensorOpsGPU.rmsNormGpuDevice(xRes1, gamma, eps, xNorm2, rows, dModel);
             TensorOpsGPU.matmulGpuDeviceFfnW1W3Projections(xNorm2, w1, w3, h1, gate, rows, dModel, dInt);
         }
+    }
+
+    /**
+     * RMSNorm и W1/W3. H1 остаётся в cPack; Gate — следующие {@code rows * dInt} float.
+     * 0, если записать в pack не удалось.
+     */
+    private static long projectFfnW1W3Packed(
+            GpuFloatBuffer x,
+            GpuFloatBuffer gamma,
+            GpuFloatBuffer normOut,
+            GpuFloatBuffer w1,
+            GpuFloatBuffer w3,
+            int rows,
+            int dModel,
+            int dInt) {
+        if (LLMConfig.fusedFfnRmsW1W3FromEnvOrProp()) {
+            return TensorOpsGPU.rmsNormFfnW1W3PackGPUDevice(
+                    x.devicePointer(),
+                    gamma.devicePointer(),
+                    TensorOpsGPU.rmsNormEps(),
+                    normOut.devicePointer(),
+                    w1.devicePointer(),
+                    w3.devicePointer(),
+                    rows,
+                    dModel,
+                    dInt);
+        }
+        TensorOpsGPU.rmsNormGpuDevice(x, gamma, TensorOpsGPU.rmsNormEps(), normOut, rows, dModel);
+        return TensorOpsGPU.ffnW1W3PackGPUDevice(
+                normOut.devicePointer(), w1.devicePointer(), w3.devicePointer(), rows, dModel, dInt);
     }
 
     public static final class AttentionForwardResult {
@@ -536,9 +567,7 @@ public final class TensorOps {
                     rows,
                     dModel,
                     dInt);
-            TensorOpsGPU.sigmoidGpuDevice(ws.getGate(), ws.getSig(), rows * dInt);
-            TensorOpsGPU.multiplyGpuDevice(ws.getGate(), ws.getSig(), ws.getGateSwish(), rows * dInt);
-            TensorOpsGPU.multiplyGpuDevice(ws.getH1(), ws.getGateSwish(), ws.getHAct(), rows * dInt);
+            TensorOpsGPU.swigluActGpuDevice(ws.getH1(), ws.getGate(), ws.getHAct(), rows * dInt);
             TensorOpsGPU.matmulGpuDeviceEx(
                     ws.getHAct(), ws.getW2(), ws.getFfnOut(), rows, dInt, dModel, false, false);
             ws.getOut().copyFromDevice(ws.getXRes1(), rows * dModel);
@@ -644,9 +673,7 @@ public final class TensorOps {
                     rows,
                     dModel,
                     dInt);
-            TensorOpsGPU.sigmoidGpuDevice(ws.getGate(), ws.getSig(), rows * dInt);
-            TensorOpsGPU.multiplyGpuDevice(ws.getGate(), ws.getSig(), ws.getGateSwish(), rows * dInt);
-            TensorOpsGPU.multiplyGpuDevice(ws.getH1(), ws.getGateSwish(), ws.getHAct(), rows * dInt);
+            TensorOpsGPU.swigluActGpuDevice(ws.getH1(), ws.getGate(), ws.getHAct(), rows * dInt);
             TensorOpsGPU.matmulGpuDeviceEx(
                     ws.getHAct(), w2Gpu, ws.getFfnOut(), rows, dInt, dModel, false, false);
             ws.getOut().copyFromDevice(ws.getXRes1(), rows * dModel);
@@ -717,9 +744,7 @@ public final class TensorOps {
 
             TensorOpsGPU.matmulGpuDeviceFfnW1W3Projections(
                     ws.getXNorm2(), ws.getW1(), ws.getW3(), ws.getH1(), ws.getGate(), rows, dModel, dIntermediate);
-            TensorOpsGPU.sigmoidGpuDevice(ws.getGate(), ws.getSig(), rows * dIntermediate);
-            TensorOpsGPU.multiplyGpuDevice(ws.getGate(), ws.getSig(), ws.getGateSwish(), rows * dIntermediate);
-            TensorOpsGPU.multiplyGpuDevice(ws.getH1(), ws.getGateSwish(), ws.getHAct(), rows * dIntermediate);
+            TensorOpsGPU.swigluActGpuDevice(ws.getH1(), ws.getGate(), ws.getHAct(), rows * dIntermediate);
             TensorOpsGPU.matmulGpuDeviceEx(
                     ws.getHAct(), ws.getW2(), ws.getFfnOut(), rows, dIntermediate, dModel, false, false);
 
@@ -1576,32 +1601,66 @@ public final class TensorOps {
             ws.ensure(rows, dModel);
             ws.getXIn().copyFromDevice(xInDevice, plane);
             TensorOpsGPU.rmsNormGpuDevice(ws.getXIn(), normG, eps, ws.getXNorm(), rows, dModel);
-            TensorOpsGPU.matmulGpuDeviceQkvProjections(
-                    ws.getXNorm(), wqB, wkB, wvB, ws.getQ(), ws.getK(), ws.getV(), rows, dModel);
-            downloadQkvHeadsAfterSplitRoPeGpu(
-                    ws,
-                    batch,
-                    seqLen,
-                    dModel,
-                    numHeads,
-                    dHead,
-                    useRoPE,
-                    0,
-                    null,
-                    null,
-                    null,
-                    null,
-                    null,
-                    0,
-                    0,
-                    false);
+            boolean canPackQkvHalf = useFlash
+                    && useRoPE
+                    && dHead == 64
+                    && storeActs
+                    && devCache.isFp16ActivationStorage()
+                    && TensorOpsGPU.cudnnSdpaAvailable();
+            long qkvPack = 0L;
+            if (canPackQkvHalf && QKV_PACKED) {
+                qkvPack = TensorOpsGPU.qkvProjectPackGPUDevice(
+                        ws.getXNorm().devicePointer(), wqB.devicePointer(), wkB.devicePointer(),
+                        wvB.devicePointer(), rows, dModel);
+                if (qkvPack == 0L) {
+                    throw new IllegalStateException("Packed QKV projection failed");
+                }
+            } else {
+                TensorOpsGPU.matmulGpuDeviceQkvProjections(
+                        ws.getXNorm(), wqB, wkB, wvB, ws.getQ(), ws.getK(), ws.getV(), rows, dModel);
+            }
+            long planeBytes = (long) plane * Float.BYTES;
+            boolean qkvHalfDirect = canPackQkvHalf
+                    && TensorOpsGPU.packQkvHalf64(
+                            qkvPack == 0L ? ws.getQ().devicePointer() : qkvPack,
+                            qkvPack == 0L ? ws.getK().devicePointer() : qkvPack + planeBytes,
+                            qkvPack == 0L ? ws.getV().devicePointer() : qkvPack + 2 * planeBytes,
+                            devCache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.ATTN_Q_HEADS),
+                            devCache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.ATTN_K_HEADS),
+                            devCache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.ATTN_V_HEADS),
+                            batch,
+                            seqLen,
+                            numHeads,
+                            0);
+            if (!qkvHalfDirect) {
+                copyQkvPackToWorkspace(ws, qkvPack, plane);
+                downloadQkvHeadsAfterSplitRoPeGpu(
+                        ws,
+                        batch,
+                        seqLen,
+                        dModel,
+                        numHeads,
+                        dHead,
+                        useRoPE,
+                        0,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        0,
+                        0,
+                        false);
+            }
             if (devCache != null) {
                 devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.X_IN, xInDevice, plane);
             }
             if (storeActs) {
-                devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.ATTN_Q_HEADS, ws.getConcatFlat(), headFloats);
-                devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.ATTN_K_HEADS, ws.getAttnOut(), headFloats);
-                devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.ATTN_V_HEADS, ws.getQ(), headFloats);
+                if (!qkvHalfDirect) {
+                    devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.ATTN_Q_HEADS, ws.getConcatFlat(), headFloats);
+                    devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.ATTN_K_HEADS, ws.getAttnOut(), headFloats);
+                    devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.ATTN_V_HEADS, ws.getQ(), headFloats);
+                }
                 devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.X_NORM1, ws.getXNorm(), plane);
             }
             int bAttn = batch * numHeads;
@@ -1618,6 +1677,12 @@ public final class TensorOps {
                         numHeads,
                         headFloats);
                 if (!halfOk) {
+                    if (qkvHalfDirect) {
+                        copyQkvPackToWorkspace(ws, qkvPack, plane);
+                        downloadQkvHeadsAfterSplitRoPeGpu(
+                                ws, batch, seqLen, dModel, numHeads, dHead, useRoPE, 0,
+                                null, null, null, null, null, 0, 0, false);
+                    }
                     TensorOpsGPU.flashAttentionForwardGpuDeviceResident(
                             ws.getConcatFlat(),
                             ws.getAttnOut(),
@@ -1735,24 +1800,20 @@ public final class TensorOps {
         synchronized (ws.exclusiveUseLock()) {
             ws.ensureFfnNormResidual(rows, dModel, dInt);
             ws.getXRes1().copyFromDevice(xRes1Device, plane);
-            rmsNormThenFfnW1W3ProjectionsGpu(
-                    ws.getXRes1(),
-                    normGammaGpu,
-                    TensorOpsGPU.rmsNormEps(),
-                    ws.getXNorm2(),
-                    w1Gpu,
-                    w3Gpu,
-                    ws.getH1(),
-                    ws.getGate(),
-                    rows,
-                    dModel,
-                    dInt);
-            TensorOpsGPU.sigmoidGpuDevice(ws.getGate(), ws.getSig(), rows * dInt);
-            TensorOpsGPU.multiplyGpuDevice(ws.getGate(), ws.getSig(), ws.getGateSwish(), rows * dInt);
-            TensorOpsGPU.multiplyGpuDevice(ws.getH1(), ws.getGateSwish(), ws.getHAct(), rows * dInt);
+            boolean storeFfnActs = devCache != null && !devCache.inputsOnly();
+            long h1Pack = projectFfnW1W3Packed(
+                    ws.getXRes1(), normGammaGpu, ws.getXNorm2(), w1Gpu, w3Gpu, rows, dModel, dInt);
+            if (h1Pack == 0L) {
+                throw new IllegalStateException("Packed FFN RMSNorm/W1/W3 failed");
+            }
+            long gatePack = h1Pack + (long) ffnMid * Float.BYTES;
+            TensorOpsGPU.swigluActGPUDevice(h1Pack, gatePack, ws.getHAct().devicePointer(), ffnMid);
+            if (storeFfnActs) {
+                devCache.copySlotFromDevicePointer(BlockActivationCacheDevice.SlotId.FFN_H1, h1Pack, ffnMid);
+                devCache.copySlotFromDevicePointer(BlockActivationCacheDevice.SlotId.FFN_GATE, gatePack, ffnMid);
+            }
             TensorOpsGPU.matmulGpuDeviceEx(
                     ws.getHAct(), w2Gpu, ws.getFfnOut(), rows, dInt, dModel, false, false);
-            boolean storeFfnActs = devCache != null && !devCache.inputsOnly();
             boolean ffnResidualFused = false;
             if (devCache != null) {
                 // Residual dropout на ветке FFN (только training); backward маскирует grad перед W2 тем же seed.
@@ -1770,8 +1831,6 @@ public final class TensorOps {
             if (devCache != null && !devCache.inputsOnly()) {
                 devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.X_NORM2, ws.getXNorm2(), plane);
                 devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.FFN_OUT, ws.getFfnOut(), plane);
-                devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.FFN_H1, ws.getH1(), ffnMid);
-                devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.FFN_GATE, ws.getGate(), ffnMid);
             }
             if (devCache != null && !devCache.inputsOnly()) {
                 devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.X_OUT, blockOutDevice, plane);
@@ -2396,6 +2455,13 @@ public final class TensorOps {
         int deviceOff = headIdx * maxSeqLen * dHead;
         cache4d.copyTo(out.internalBuffer(), 0, prefixLen * dHead, deviceOff);
         return out;
+    }
+
+    private static void copyQkvPackToWorkspace(GpuAttentionResidentWorkspace ws, long qkvPack, int plane) {
+        if (qkvPack != 0L && !TensorOpsGPU.qkvCopyPackGPUDevice(
+                qkvPack, ws.getQ().devicePointer(), ws.getK().devicePointer(), ws.getV().devicePointer(), plane)) {
+            throw new IllegalStateException("Packed QKV copy failed");
+        }
     }
 
     /**

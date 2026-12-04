@@ -222,9 +222,9 @@ static void launch_softmax_last_dim_block_chunked(
         if (grid_x == 0u) {
             break;
         }
-        softmax_last_dim_block_kernel<<<grid_x, kSoftmaxBlockDim, smem, stream>>>(
+        JGPT_LAUNCH_RUST(softmax_last_dim_block_kernel, grid_x, kSoftmaxBlockDim, smem, stream,
                 src, dst, nrows_total, row_off, inner);
-        const cudaError_t le = cudaGetLastError();
+        const cudaError_t le = jgpt_cuda_last_error();
         if (le != cudaSuccess) {
             fprintf(stderr, "launch_softmax_last_dim_block_chunked: %s\n", cudaGetErrorString(le));
             return;
@@ -344,13 +344,13 @@ static bool launch_softmax_scaled_masked_block_chunked(
             break;
         }
         if (d_probs == d_scores) {
-            softmax_scaled_masked_inplace_block_kernel<<<grid_x, kSoftmaxBlockDim, smem, stream>>>(
-                    d_scores, d_mask, scale, nrows_total, row_off, inner);
+            JGPT_LAUNCH_RUST(softmax_scaled_masked_inplace_block_kernel, grid_x, kSoftmaxBlockDim, smem, stream,
+                d_scores, d_mask, scale, nrows_total, row_off, inner);
         } else {
-            softmax_scaled_masked_block_kernel<<<grid_x, kSoftmaxBlockDim, smem, stream>>>(
-                    d_scores, d_probs, d_mask, scale, nrows_total, row_off, inner);
+            JGPT_LAUNCH_RUST(softmax_scaled_masked_block_kernel, grid_x, kSoftmaxBlockDim, smem, stream,
+                d_scores, d_probs, d_mask, scale, nrows_total, row_off, inner);
         }
-        const cudaError_t le = cudaGetLastError();
+        const cudaError_t le = jgpt_cuda_last_error();
         if (le != cudaSuccess) {
             fprintf(stderr, "launch_softmax_scaled_masked_block_chunked: %s\n", cudaGetErrorString(le));
             return false;
@@ -735,20 +735,21 @@ static constexpr int kRmsNormFwdBlockThreshold = 64;
 
 
 
-static void launch_rms_norm_fwd(const float* src, const float* gamma, float* dst,
+static bool launch_rms_norm_fwd(const float* src, const float* gamma, float* dst,
         int outer, int lastDim, float eps) {
     if (lastDim >= kRmsNormFwdBlockThreshold) {
         // 2*kSoftmaxNumWarps для fused blockReduceMaxSum256
         size_t smem = kSoftmaxNumWarps * 2 * sizeof(float);
-        rms_norm_fwd_block_kernel<<<outer, kSoftmaxBlockDim, smem, kTensorCudaStream>>>(
-                src, gamma, dst, outer, lastDim, eps);
+        JGPT_LAUNCH_RUST(rms_norm_fwd_block_kernel, outer, kSoftmaxBlockDim, smem, kTensorCudaStream,
+        src, gamma, dst, outer, lastDim, eps);
     } else {
         int threads = jgpt_cuda_get_optimal_block_size();
         int blocks = (outer + threads - 1) / threads;
-        rms_norm_fwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(
-                src, gamma, dst, outer, lastDim, eps);
+        JGPT_LAUNCH_RUST(rms_norm_fwd_kernel, blocks, threads, 0, kTensorCudaStream,
+        src, gamma, dst, outer, lastDim, eps);
     }
-    CUDA_KERNEL_CHECK();
+    CUDA_KERNEL_CHECK_RV(false);
+    return true;
 }
 
 /**
@@ -1291,7 +1292,7 @@ __global__ void softmax_last_dim_bwd_kernel(
 
 /**
  * Backward softmax по последней оси, block-per-row. VJP: gIn[j] += p[j]*(gOut[j] - dot(p,gOut)).
- * Запуск: gridDim.x=nrows, blockDim.x=kSoftmaxBlockDim, smem=kSoftmaxNumWarps*sizeof(float).
+ * Запуск: gridDim.x=nrows, blockDim.x=kSoftmaxBlockDim, smem=2*kSoftmaxNumWarps*sizeof(float).
  */
 __global__ void softmax_last_dim_bwd_block_kernel(
         const float* __restrict__ gOut, const float* __restrict__ p,
@@ -1322,7 +1323,7 @@ static void launch_softmax_last_dim_bwd_block_chunked(
         fprintf(stderr, "softmax_last_dim_bwd_block: row*inner offset overflow\n");
         return;
     }
-    const size_t smem = static_cast<size_t>(kSoftmaxNumWarps) * sizeof(float);
+    const size_t smem = static_cast<size_t>(kSoftmaxNumWarps * 2) * sizeof(float);
     const unsigned int chunk_cap = jgpt_extra_cuda_max_grid_x();
     const long long chunk_ll = static_cast<long long>(chunk_cap);
 
@@ -1332,9 +1333,9 @@ static void launch_softmax_last_dim_bwd_block_chunked(
         if (grid_x == 0u) {
             break;
         }
-        softmax_last_dim_bwd_block_kernel<<<grid_x, kSoftmaxBlockDim, smem, stream>>>(
+        JGPT_LAUNCH_RUST(softmax_last_dim_bwd_block_kernel, grid_x, kSoftmaxBlockDim, smem, stream,
                 gOut, p, gIn, nrows_total, row_off, inner);
-        const cudaError_t le = cudaGetLastError();
+        const cudaError_t le = jgpt_cuda_last_error();
         if (le != cudaSuccess) {
             fprintf(stderr, "launch_softmax_last_dim_bwd_block_chunked: %s\n", cudaGetErrorString(le));
             return;
@@ -1652,13 +1653,13 @@ static void launch_rms_norm_bwd(const float* gOut, const float* x, const float* 
     if (lastDim >= kRmsNormBwdBlockThreshold) {
         // smem: kSoftmaxNumWarps*2 floats for reductions + lastDim floats for gGamma staging
         size_t smem = (kSoftmaxNumWarps * 2 + lastDim) * sizeof(float);
-        rms_norm_bwd_block_kernel<<<outer, kSoftmaxBlockDim, smem, kTensorCudaStream>>>(
-                gOut, x, gamma, eps, gX, gGamma, residualAdd, outer, lastDim);
+        JGPT_LAUNCH_RUST(rms_norm_bwd_block_kernel, outer, kSoftmaxBlockDim, smem, kTensorCudaStream,
+        gOut, x, gamma, eps, gX, gGamma, residualAdd, outer, lastDim);
     } else {
         int threads = jgpt_cuda_get_optimal_block_size();
         int blocks = (outer + threads - 1) / threads;
-        rms_norm_bwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(
-                gOut, x, gamma, eps, gX, gGamma, residualAdd, outer, lastDim);
+        JGPT_LAUNCH_RUST(rms_norm_bwd_kernel, blocks, threads, 0, kTensorCudaStream,
+        gOut, x, gamma, eps, gX, gGamma, residualAdd, outer, lastDim);
     }
     CUDA_KERNEL_CHECK();
 }
@@ -1685,12 +1686,13 @@ static void launch_softmax_last_dim(const float* src, float* dst, long long nrow
                 break;
             }
             if (use_fp16_softmax) {
-                softmax_last_dim_kernel_fp16<<<blocks, threads, 0, kTensorCudaStream>>>(
-                        src, dst, nrows_ll, row_off, inner);
+                JGPT_LAUNCH_RUST(softmax_last_dim_kernel_fp16, blocks, threads, 0, kTensorCudaStream,
+                src, dst, nrows_ll, row_off, inner);
             } else {
-                softmax_last_dim_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(src, dst, nrows_ll, row_off, inner);
+                JGPT_LAUNCH_RUST(softmax_last_dim_kernel, blocks, threads, 0, kTensorCudaStream,
+                src, dst, nrows_ll, row_off, inner);
             }
-            const cudaError_t le = cudaGetLastError();
+            const cudaError_t le = jgpt_cuda_last_error();
             if (le != cudaSuccess) {
                 fprintf(stderr, "launch_softmax_last_dim (small): %s\n", cudaGetErrorString(le));
                 return;
@@ -1722,9 +1724,9 @@ static void launch_softmax_last_dim_bwd(const float* gOut, const float* p, float
             if (blocks == 0u) {
                 break;
             }
-            softmax_last_dim_bwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(
-                    gOut, p, gIn, nrows_ll, row_off, inner);
-            const cudaError_t le = cudaGetLastError();
+            JGPT_LAUNCH_RUST(softmax_last_dim_bwd_kernel, blocks, threads, 0, kTensorCudaStream,
+                gOut, p, gIn, nrows_ll, row_off, inner);
+            const cudaError_t le = jgpt_cuda_last_error();
             if (le != cudaSuccess) {
                 fprintf(stderr, "launch_softmax_last_dim_bwd (small): %s\n", cudaGetErrorString(le));
                 return;
@@ -1741,10 +1743,10 @@ static void launch_cross_entropy(const float* logits, const float* targets, floa
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (nrows + threads - 1) / threads;
     if (use_fp16_softmax) {
-        cross_entropy_softmax_grad_loss_kernel_fp16<<<blocks, threads, 0, kTensorCudaStream>>>(
+        JGPT_LAUNCH_RUST(cross_entropy_softmax_grad_loss_kernel_fp16, blocks, threads, 0, kTensorCudaStream,
                 logits, targets, grad, scale, loss_sum, valid, nrows, vocab);
     } else {
-        cross_entropy_softmax_grad_loss_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(
+        JGPT_LAUNCH_RUST(cross_entropy_softmax_grad_loss_kernel, blocks, threads, 0, kTensorCudaStream,
                 logits, targets, grad, scale, loss_sum, valid, nrows, vocab);
     }
     CUDA_KERNEL_CHECK();
@@ -1755,10 +1757,10 @@ static void launch_cross_entropy_i32(const float* logits, const int* targets_i, 
     // Use optimized block-per-row kernel with 256 threads per row
     const size_t smem = static_cast<size_t>(kSoftmaxNumWarps * 2) * sizeof(float);
     if (use_fp16_softmax) {
-        cross_entropy_softmax_grad_loss_block_kernel_fp16<<<nrows, kSoftmaxBlockDim, smem, kTensorCudaStream>>>(
+        JGPT_LAUNCH_RUST(cross_entropy_softmax_grad_loss_block_kernel_fp16, nrows, kSoftmaxBlockDim, smem, kTensorCudaStream,
                 logits, targets_i, grad, scale, loss_sum, valid, nrows, vocab);
     } else {
-        cross_entropy_softmax_grad_loss_block_kernel<<<nrows, kSoftmaxBlockDim, smem, kTensorCudaStream>>>(
+        JGPT_LAUNCH_RUST(cross_entropy_softmax_grad_loss_block_kernel, nrows, kSoftmaxBlockDim, smem, kTensorCudaStream,
                 logits, targets_i, grad, scale, loss_sum, valid, nrows, vocab);
     }
     CUDA_KERNEL_CHECK();
@@ -1776,7 +1778,7 @@ __global__ void float_token_ids_to_int32_kernel(const float* src, int* dst, int 
 static void launch_float_to_int32_targets(const float* d_float_src, int* d_int_dst, int n) {
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    float_token_ids_to_int32_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_float_src, d_int_dst, n);
+    JGPT_LAUNCH_RUST(float_token_ids_to_int32_kernel, blocks, threads, 0, kTensorCudaStream, d_float_src, d_int_dst, n);
     CUDA_KERNEL_CHECK();
 }
 
@@ -1956,7 +1958,7 @@ static bool attn_fwd_aux_ensure_qk_probs_only(
                     stderr,
                     "attn_fwd_aux_ensure_qk_probs_only: cudaMalloc %zu bytes failed: %s\n",
                     total,
-                    cudaGetErrorString(cudaGetLastError()));
+                    cudaGetErrorString(jgpt_cuda_last_error()));
             return false;
         }
         g_attn_fwd_graph_aux_total = total;
@@ -2039,7 +2041,7 @@ static constexpr int kFaBc = JGPT_FA_TILE_SIZE;    // KV tile rows
 static_assert(kFaDh > 0 && (kFaDh % 2) == 0, "FlashAttention: d_head must be positive even");
 
 /** Поднимает лимит dynamic shared memory, если плитка (Br/Bc/Dh) требует больше 48 KiB на блок. */
-static cudaError_t flash_kernel_ensure_dyn_smem(const void* kernel, size_t dynamic_shmem) {
+static cudaError_t flash_kernel_ensure_dyn_smem(const void* kernel, const char* rust_name, size_t dynamic_shmem) {
     constexpr size_t kDefaultDynSmem = 48u * 1024u;
     if (dynamic_shmem <= kDefaultDynSmem) {
         return cudaSuccess;
@@ -2047,8 +2049,35 @@ static cudaError_t flash_kernel_ensure_dyn_smem(const void* kernel, size_t dynam
     if (dynamic_shmem > static_cast<size_t>(INT_MAX)) {
         return cudaErrorInvalidValue;
     }
+#if defined(JGPT_ENABLE_RUST_KERNELS)
+    if (jgpt_rust_kernels_enabled()) {
+        CUkernel rust_kernel = nullptr;
+        auto status = jgpt_rust_kernel_lookup(rust_name, &rust_kernel);
+        CUdevice device = 0;
+        if (status == CUDA_SUCCESS) {
+            status = cuCtxGetDevice(&device);
+        }
+        if (status == CUDA_SUCCESS) {
+            status = cuKernelSetAttribute(CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                static_cast<int>(dynamic_shmem), rust_kernel, device);
+        }
+        if (status != CUDA_SUCCESS) {
+            const char* message = nullptr;
+            cuGetErrorString(status, &message);
+            fprintf(stderr, "Rust CUDA kernel %s shared memory: %s (%d)\n",
+                rust_name, message ? message : "driver error", status);
+            return cudaErrorInvalidValue;
+        }
+        return cudaSuccess;
+    }
+#else
+    (void) rust_name;
+#endif
     return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(dynamic_shmem));
 }
+
+#define JGPT_FLASH_ENSURE_DYN_SMEM(kernel, bytes) \
+    flash_kernel_ensure_dyn_smem(reinterpret_cast<const void*>(kernel), #kernel, bytes)
 
 /* Thread-local D: jgpt_extra_tls().flash_attn (fa_ensure_D в начале .cu). */
 
@@ -2566,13 +2595,13 @@ static bool flash_attn_fwd_run(
     constexpr size_t smem =
         (kFaBr + 2 * kFaBc) * kFaDh * sizeof(float)   // q + k + v tiles
         + kFaBc * kFaBr * sizeof(float);               // s_smem [kFaBc][kFaBr]
-    cudaError_t sa = flash_kernel_ensure_dyn_smem((const void*)flash_attn_fwd_kernel, smem);
+    cudaError_t sa = JGPT_FLASH_ENSURE_DYN_SMEM(flash_attn_fwd_kernel, smem);
     if (sa != cudaSuccess) {
         fprintf(stderr, "flash_attn_fwd: cudaFuncSetAttribute smem=%zu: %s\n", smem, cudaGetErrorString(sa));
         return false;
     }
-    flash_attn_fwd_kernel<<<grid, kFaBr, smem, kTensorCudaStream>>>(
-            d_q, d_k, d_v, d_o, d_lse, BH, S, scale);
+    JGPT_LAUNCH_RUST(flash_attn_fwd_kernel, grid, kFaBr, smem, kTensorCudaStream,
+        d_q, d_k, d_v, d_o, d_lse, BH, S, scale);
     CUDA_KERNEL_CHECK_RV(false);
     return flash_attn_sync_stream_ok("flash_attn_fwd");
 }
@@ -2639,8 +2668,8 @@ static bool flash_attn_bwd_run(
         return false;
     }
     const int d_grid = static_cast<int>(d_grid_ll);
-    flash_attn_compute_D_kernel<<<d_grid, 64, 0, kTensorCudaStream>>>(
-            d_do, d_o, jgpt_extra::jgpt_extra_tls().flash_attn.d_D, BH, S);
+    JGPT_LAUNCH_RUST(flash_attn_compute_D_kernel, d_grid, 64, 0, kTensorCudaStream,
+        d_do, d_o, jgpt_extra::jgpt_extra_tls().flash_attn.d_D, BH, S);
     CUDA_KERNEL_CHECK_RV(false);
 
     // 2. dK, dV kernel (one block per kv_tile)
@@ -2661,13 +2690,13 @@ static bool flash_attn_bwd_run(
         return false;
     }
     const int grid_dkdv = static_cast<int>(grid_dkdv_ll);
-    cudaError_t sb = flash_kernel_ensure_dyn_smem((const void*)flash_attn_bwd_dkdv_kernel, smem_dkdv);
+    cudaError_t sb = JGPT_FLASH_ENSURE_DYN_SMEM(flash_attn_bwd_dkdv_kernel, smem_dkdv);
     if (sb != cudaSuccess) {
         fprintf(stderr, "flash_attn_bwd dkdv: cudaFuncSetAttribute smem=%zu: %s\n", smem_dkdv, cudaGetErrorString(sb));
         return false;
     }
-    flash_attn_bwd_dkdv_kernel<<<grid_dkdv, kFaBc, smem_dkdv, kTensorCudaStream>>>(
-            d_q, d_k, d_v, d_do, d_lse, jgpt_extra::jgpt_extra_tls().flash_attn.d_D,
+    JGPT_LAUNCH_RUST(flash_attn_bwd_dkdv_kernel, grid_dkdv, kFaBc, smem_dkdv, kTensorCudaStream,
+        d_q, d_k, d_v, d_do, d_lse, jgpt_extra::jgpt_extra_tls().flash_attn.d_D,
             d_dk, d_dv, BH, S, scale);
     CUDA_KERNEL_CHECK_RV(false);
 
@@ -2689,13 +2718,13 @@ static bool flash_attn_bwd_run(
         return false;
     }
     const int grid_dq = static_cast<int>(grid_dq_ll);
-    sb = flash_kernel_ensure_dyn_smem((const void*)flash_attn_bwd_dq_kernel, smem_dq);
+    sb = JGPT_FLASH_ENSURE_DYN_SMEM(flash_attn_bwd_dq_kernel, smem_dq);
     if (sb != cudaSuccess) {
         fprintf(stderr, "flash_attn_bwd dq: cudaFuncSetAttribute smem=%zu: %s\n", smem_dq, cudaGetErrorString(sb));
         return false;
     }
-    flash_attn_bwd_dq_kernel<<<grid_dq, kFaBr, smem_dq, kTensorCudaStream>>>(
-            d_q, d_k, d_v, d_do, d_lse, jgpt_extra::jgpt_extra_tls().flash_attn.d_D,
+    JGPT_LAUNCH_RUST(flash_attn_bwd_dq_kernel, grid_dq, kFaBr, smem_dq, kTensorCudaStream,
+        d_q, d_k, d_v, d_do, d_lse, jgpt_extra::jgpt_extra_tls().flash_attn.d_D,
             d_dq, BH, S, scale);
     CUDA_KERNEL_CHECK_RV(false);
     return flash_attn_sync_stream_ok("flash_attn_bwd");

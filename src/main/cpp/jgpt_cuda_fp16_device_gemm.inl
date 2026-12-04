@@ -15,13 +15,15 @@
 struct Fp16WeightMirror {
     __half* data;
     size_t count;
+    bool valid;
 };
 static std::mutex weight_mirror_mutex;
 static std::unordered_map<const float*, Fp16WeightMirror> weight_mirrors;
 
 int jgpt_fp16_weight_register(const float* data, size_t count) {
     std::lock_guard<std::mutex> lock(weight_mirror_mutex);
-    if (weight_mirrors.find(data) != weight_mirrors.end()) return 1;
+    const auto existing = weight_mirrors.find(data);
+    if (existing != weight_mirrors.end()) return existing->second.valid ? 1 : 0;
     if (data == nullptr || count == 0 || jgpt_alloc_n_elem_overflows(count, sizeof(__half))) return 0;
     jgpt_cuda_ensure_stream();
     cudaStreamCaptureStatus capture;
@@ -33,19 +35,19 @@ int jgpt_fp16_weight_register(const float* data, size_t count) {
         cudaFree(mirror);
         return 0;
     }
-    weight_mirrors.emplace(data, Fp16WeightMirror{mirror, count});
+    weight_mirrors.emplace(data, Fp16WeightMirror{mirror, count, true});
     return 1;
 }
 
-void jgpt_fp16_weight_refresh(const float* data) {
+int jgpt_fp16_weight_refresh(const float* data) {
     std::lock_guard<std::mutex> lock(weight_mirror_mutex);
     auto found = weight_mirrors.find(data);
     if (found != weight_mirrors.end()) {
         jgpt_cuda_ensure_stream();
-        if (!launch_float_to_half_n(data, found->second.data, found->second.count)) {
-            fprintf(stderr, "jgpt_fp16_weight_refresh: float→half conversion failed\n");
-        }
+        found->second.valid = launch_float_to_half_n(data, found->second.data, found->second.count);
+        return found->second.valid ? 1 : 0;
     }
+    return 1;
 }
 
 void jgpt_fp16_weight_remove(const float* data) {
@@ -61,7 +63,7 @@ void jgpt_fp16_weight_remove(const float* data) {
 static __half* jgpt_fp16_weight_lookup(const float* data, size_t count) {
     std::lock_guard<std::mutex> lock(weight_mirror_mutex);
     auto found = weight_mirrors.find(data);
-    return found != weight_mirrors.end() && count <= found->second.count ? found->second.data : nullptr;
+    return found != weight_mirrors.end() && found->second.valid && count <= found->second.count ? found->second.data : nullptr;
 }
 
 static std::atomic<int> g_device_fp16_gemm{0};

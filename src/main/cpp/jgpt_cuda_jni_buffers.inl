@@ -116,15 +116,13 @@ static void jgpt_cuda_device_buffer_free(JNIEnv* env, jclass clazz, jlong ptr, c
 
 JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_nativeConvertFloatDeviceToHalfDevice(
     JNIEnv* env, jclass clazz, jlong srcFloat, jlong dstHalf, jint n) {
-    (void) env;
     (void) clazz;
     if (srcFloat == 0 || dstHalf == 0 || n <= 0) return;
     jgpt_cuda_ensure_stream();
     if (!launch_float_to_half(
             reinterpret_cast<const float*>(static_cast<uintptr_t>(srcFloat)),
-            reinterpret_cast<__half*>(static_cast<uintptr_t>(dstHalf)),
-            n)) {
-        fprintf(stderr, "nativeConvertFloatDeviceToHalfDevice: float→half conversion failed\n");
+            reinterpret_cast<__half*>(static_cast<uintptr_t>(dstHalf)), n)) {
+        jgpt_jni_throw_illegal_state(env, "Device FP32 to FP16 conversion failed");
     }
 }
 

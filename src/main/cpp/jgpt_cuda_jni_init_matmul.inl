@@ -883,7 +883,7 @@ JNIEXPORT jint JNICALL Java_com_veles_llm_jgpt_ops_TransformerBackward_ffnBackwa
 }
 
 #if defined(JGPT_ENABLE_RUST_KERNELS)
-static int backward_attention_plane64(int batch, int seq, int heads) {
+static int attention_plane64(int batch, int seq, int heads) {
     if (batch <= 0 || seq <= 0 || heads <= 0 || heads > INT_MAX / 64) return 0;
     const long long rows = static_cast<long long>(batch) * seq;
     const int model = heads * 64;
@@ -891,10 +891,51 @@ static int backward_attention_plane64(int batch, int seq, int heads) {
 }
 #endif
 
+JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_attentionOutputProjectionHalfGPUDevice(
+        JNIEnv* env, jclass, jlong dOHalf, jlong dConcatHalf, jlong dWo, jlong dOut,
+        jint batch, jint seq, jint heads) {
+#if defined(JGPT_ENABLE_RUST_KERNELS)
+    const int count = attention_plane64(batch, seq, heads);
+    if (!jgpt_rust_kernels_enabled() || !jgpt_device_fp16_gemm_enabled()
+            || count == 0 || dOHalf == 0 || dConcatHalf == 0 || dWo == 0 || dOut == 0
+            || dOHalf == dConcatHalf) {
+        return JNI_FALSE;
+    }
+    jgpt_cuda_ensure_stream();
+    const auto handle = get_cublas_handle();
+    if (handle == nullptr) {
+        jgpt_jni_throw_illegal_state(env, "cuBLAS handle unavailable for attention Wo");
+        return JNI_FALSE;
+    }
+    const auto o = reinterpret_cast<const __half*>(static_cast<uintptr_t>(dOHalf));
+    const auto concat = reinterpret_cast<__half*>(static_cast<uintptr_t>(dConcatHalf));
+    const int threads = jgpt_cuda_get_optimal_block_size();
+    const int blocks = 1 + (count - 1) / threads;
+    using Concat = void (*)(const __half*, __half*, int, int, int);
+    JGPT_LAUNCH_RUST_BWD(concat_heads_half64_kernel, Concat, blocks, threads, o, concat, batch, seq, heads);
+    if (jgpt_cuda_last_error() != cudaSuccess) return JNI_FALSE;
+
+    const int model = heads * 64;
+    const auto status = jgpt_cublas_device_gemm_rowmajor_ah(handle, 0, 0, count / model, model, model,
+            concat, reinterpret_cast<const float*>(static_cast<uintptr_t>(dWo)),
+            reinterpret_cast<float*>(static_cast<uintptr_t>(dOut)), 1.f, 0.f);
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        fprintf(stderr, "attention Wo half GEMM failed (status %d)\n", (int) status);
+        jgpt_jni_throw_illegal_state(env, "Attention Wo half GEMM failed");
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+#else
+    (void) env; (void) dOHalf; (void) dConcatHalf; (void) dWo; (void) dOut;
+    (void) batch; (void) seq; (void) heads;
+    return JNI_FALSE;
+#endif
+}
+
 JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_ops_TransformerBackward_splitAttentionGradFp16(
         JNIEnv*, jclass, jlong src, jlong dst, jint batch, jint seq, jint heads) {
 #if defined(JGPT_ENABLE_RUST_KERNELS)
-    const int count = backward_attention_plane64(batch, seq, heads);
+    const int count = attention_plane64(batch, seq, heads);
     if (!jgpt_rust_kernels_enabled() || count == 0 || src == 0 || dst == 0) return JNI_FALSE;
     jgpt_cuda_ensure_stream();
     const int threads = jgpt_cuda_get_optimal_block_size();
@@ -914,7 +955,7 @@ static cublasStatus_t attention_qkv_backward_fp16(
         jint batch, jint seq, jint heads, float betaDwq, float betaDwk, float betaDwv,
         jlong dConcat, jlong dGradOut, jlong dGradWo, float betaDwo) {
 #if defined(JGPT_ENABLE_RUST_KERNELS)
-    const int count = backward_attention_plane64(batch, seq, heads);
+    const int count = attention_plane64(batch, seq, heads);
     if (!jgpt_rust_kernels_enabled() || !jgpt_device_fp16_gemm_enabled()) return CUBLAS_STATUS_NOT_SUPPORTED;
     if (count == 0 || dQ == 0 || dK == 0 || dV == 0 || dNorm == 0 || dX == 0
             || dWq == 0 || dWk == 0 || dWv == 0 || dGradWq == 0 || dGradWk == 0 || dGradWv == 0) {

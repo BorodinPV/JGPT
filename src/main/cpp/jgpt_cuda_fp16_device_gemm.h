@@ -11,7 +11,7 @@ extern "C" {
 /** Согласовано с Java {@code JGPT_FP16_MATMUL} / {@code TensorOpsGPU.useFp16Matmul()}. */
 // Mirrors are owned by the FP32 allocation and released before that allocation is freed.
 int jgpt_fp16_weight_register(const float* data, size_t count);
-void jgpt_fp16_weight_refresh(const float* data);
+int jgpt_fp16_weight_refresh(const float* data);
 void jgpt_fp16_weight_remove(const float* data);
 void jgpt_device_fp16_gemm_set(int enabled);
 int jgpt_device_fp16_gemm_enabled(void);

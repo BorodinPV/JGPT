@@ -95,6 +95,8 @@ if (( skip_build )); then
 fi
 # Packed QKV forward path:可通过 JGPT_QKV_PACKED={true|false} переключить для A/B.
 export JGPT_QKV_PACKED="${JGPT_QKV_PACKED:-true}"
+# FP16 O → Wo attention projection:可通过 JGPT_ATTN_WO_HALF={true|false} переключить для A/B.
+export JGPT_ATTN_WO_HALF="${JGPT_ATTN_WO_HALF:-false}"
 
 log_file="$root/training_12L_768.log"
 export JGPT_FINETUNE=0
@@ -113,7 +115,7 @@ printf '[12L-768] seq=%s batch=%s accum=%s dropout=%s loss=%s graph=%s\n' \
     "$JGPT_TRAIN_LOSS_MODE" "$JGPT_DECODER_LAYER_CUDA_GRAPH"
 printf '[12L-768] token_cache=%s  Java memory=%s\n' "${JGPT_TOKEN_CACHE:-1}" "$JGPT_JAVA_MEM"
 printf '[12L-768] cuda=%s\n[12L-768] cuda_extra=%s\n[12L-768] cubin=%s\n' "$JGPT_CUDA_LIB" "$JGPT_CUDA_EXTRA_LIB" "$JGPT_RUST_CUDA_CUBIN"
-printf '[12L-768] qkvPacked=%s backward fusedFp16 rmsNormHalf directWeightGrad\n' "$JGPT_QKV_PACKED"
+printf '[12L-768] qkvPacked=%s attnWoHalf=%s backward fusedFp16 rmsNormHalf directWeightGrad\n' "$JGPT_QKV_PACKED" "$JGPT_ATTN_WO_HALF"
 (( ! check_only )) || exit 0
 
 if (( ! skip_build )); then
@@ -129,6 +131,7 @@ classpath="$root/target/classes:$(tr -d '\r\n' < "$classpath_file")"
 "$JAVA_HOME/bin/java" "$JGPT_JAVA_MEM" \
     -Djgpt.cuda.lib="$JGPT_CUDA_LIB" \
     -Djgpt.forward.qkvPacked="$JGPT_QKV_PACKED" \
+    -Djgpt.forward.attnWoHalf="$JGPT_ATTN_WO_HALF" \
     -Djgpt.backward.fusedFp16=true \
     -Djgpt.backward.rmsNormHalf=true \
     -Djgpt.backward.directWeightGrad=true \

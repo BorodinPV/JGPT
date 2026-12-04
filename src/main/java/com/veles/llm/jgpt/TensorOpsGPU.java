@@ -31,6 +31,10 @@ public final class TensorOpsGPU {
 
     public static native boolean qkvCopyPackGPUDevice(long pack, long q, long k, long v, int plane);
 
+    /** Concat packed FP16 attention heads into the cache and project with Wo into FP32. */
+    public static native boolean attentionOutputProjectionHalfGPUDevice(
+            long outHeadsHalf, long concatHalf, long wo, long out, int batch, int seq, int heads);
+
     /** Optional persistent FP16 mirror of a model's FP32 matrix. Register before graph capture. */
     public static native boolean registerFp16Weight(long pointer, long count);
     public static native void refreshFp16Weight(long pointer);

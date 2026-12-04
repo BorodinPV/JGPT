@@ -31,6 +31,7 @@ public final class TensorOps {
 
     private static final Logger log = LoggerFactory.getLogger(TensorOps.class);
     private static final boolean QKV_PACKED = Boolean.getBoolean("jgpt.forward.qkvPacked");
+    private static final boolean ATTN_WO_HALF = Boolean.getBoolean("jgpt.forward.attnWoHalf");
 
     /**
      * H2D маски attention с Java heap недопустим внутри {@code cudaStreamBeginCapture} — граф необходимо строить с уже
@@ -1664,9 +1665,10 @@ public final class TensorOps {
                 devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.X_NORM1, ws.getXNorm(), plane);
             }
             int bAttn = batch * numHeads;
+            long outHeadsHalf = 0L;
             if (useFlash) {
                 GpuFloatBuffer lseDev = storeActs ? devCache.attnLseBuffer() : ws.ensureFlashLse(bAttn * seqLen);
-                boolean halfOk = tryFlashAttentionForwardPackedHalf(
+                outHeadsHalf = tryFlashAttentionForwardPackedHalf(
                         ws,
                         storeActs ? devCache : null,
                         lseDev,
@@ -1676,7 +1678,7 @@ public final class TensorOps {
                         scale,
                         numHeads,
                         headFloats);
-                if (!halfOk) {
+                if (outHeadsHalf == 0L) {
                     if (qkvHalfDirect) {
                         copyQkvPackToWorkspace(ws, qkvPack, plane);
                         downloadQkvHeadsAfterSplitRoPeGpu(
@@ -1725,12 +1727,27 @@ public final class TensorOps {
                     devCache.storeAttnProbsFromFloatStagingIfFp16(probsWrite, probFloats);
                 }
             }
-            TensorOpsGPU.concatHeadsGpuDevice(ws.getK(), ws.getConcatFlat(), batch, numHeads, seqLen, dHead);
-            if (storeActs) {
-                devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.ATTN_CONCAT, ws.getConcatFlat(), plane);
+            boolean woHalf = ATTN_WO_HALF && outHeadsHalf != 0L && dHead == 64
+                    && storeActs && devCache.isFp16ActivationStorage() && TensorOpsGPU.useFp16Matmul()
+                    && TensorOpsGPU.attentionOutputProjectionHalfGPUDevice(
+                            outHeadsHalf, devCache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.ATTN_CONCAT),
+                            woB.devicePointer(), ws.getAttnOut().devicePointer(), batch, seqLen, numHeads);
+            if (!woHalf) {
+                if (outHeadsHalf != 0L) {
+                    TensorOpsGPU.convertHalfDeviceToFloatDevice(outHeadsHalf, ws.getK().devicePointer(), headFloats);
+                    if (storeActs && !devCache.isFp16ActivationStorage()) {
+                        devCache.copySlotFromDeviceFloat(
+                                BlockActivationCacheDevice.SlotId.ATTN_OUT_HEADS, ws.getK(), headFloats);
+                    }
+                }
+                TensorOpsGPU.concatHeadsGpuDevice(ws.getK(), ws.getConcatFlat(), batch, numHeads, seqLen, dHead);
+                if (storeActs) {
+                    devCache.copySlotFromDeviceFloat(
+                            BlockActivationCacheDevice.SlotId.ATTN_CONCAT, ws.getConcatFlat(), plane);
+                }
+                TensorOpsGPU.matmulGpuDeviceEx(
+                        ws.getConcatFlat(), woB, ws.getAttnOut(), rows, dModel, dModel, false, false);
             }
-            TensorOpsGPU.matmulGpuDeviceEx(
-                    ws.getConcatFlat(), woB, ws.getAttnOut(), rows, dModel, dModel, false, false);
             boolean attnResidualFused = false;
             if (devCache != null) {
                 // Residual dropout на ветке attention (только training); backward маскирует grad перед Wo тем же seed.
@@ -2465,10 +2482,9 @@ public final class TensorOps {
     }
 
     /**
-     * cuDNN SDPA on packed FP16 Q/K/V/O. Writes float O into {@code ws.getK()} for concatHeads.
-     * With an FP16 device cache, Q/K/V/O stay in cache half slots (no second f32 convert around SDPA).
+     * cuDNN SDPA on packed FP16 Q/K/V/O. Returns the half O pointer or 0 on fallback.
      */
-    private static boolean tryFlashAttentionForwardPackedHalf(
+    private static long tryFlashAttentionForwardPackedHalf(
             GpuAttentionResidentWorkspace ws,
             BlockActivationCacheDevice devCache,
             GpuFloatBuffer lseDev,
@@ -2479,7 +2495,7 @@ public final class TensorOps {
             int numHeads,
             int headFloats) {
         if (!TensorOpsGPU.cudnnSdpaAvailable()) {
-            return false;
+            return 0L;
         }
         long qh;
         long kh;
@@ -2503,15 +2519,8 @@ public final class TensorOps {
             vh = ws.getVHalf().devicePointer();
             oh = ws.getOHalf().devicePointer();
         }
-        if (!TensorOpsGPU.flashAttentionForwardGpuDeviceResidentHalf(
-                qh, kh, vh, oh, lseDev, bAttn, seqLen, dHead, scale, numHeads)) {
-            return false;
-        }
-        TensorOpsGPU.convertHalfDeviceToFloatDevice(oh, ws.getK().devicePointer(), headFloats);
-        if (devCache != null && !devCache.isFp16ActivationStorage()) {
-            devCache.copySlotFromDeviceFloat(BlockActivationCacheDevice.SlotId.ATTN_OUT_HEADS, ws.getK(), headFloats);
-        }
-        return true;
+        return TensorOpsGPU.flashAttentionForwardGpuDeviceResidentHalf(
+                qh, kh, vh, oh, lseDev, bAttn, seqLen, dHead, scale, numHeads) ? oh : 0L;
     }
 
     /**

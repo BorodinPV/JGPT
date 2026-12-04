@@ -96,7 +96,7 @@ fi
 # Packed QKV forward path:可通过 JGPT_QKV_PACKED={true|false} переключить для A/B.
 export JGPT_QKV_PACKED="${JGPT_QKV_PACKED:-true}"
 # FP16 O → Wo attention projection:可通过 JGPT_ATTN_WO_HALF={true|false} переключить для A/B.
-export JGPT_ATTN_WO_HALF="${JGPT_ATTN_WO_HALF:-false}"
+export JGPT_ATTN_WO_HALF="${JGPT_ATTN_WO_HALF:-true}"
 
 log_file="$root/training_12L_768.log"
 export JGPT_FINETUNE=0

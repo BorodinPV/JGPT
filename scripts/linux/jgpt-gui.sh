@@ -30,6 +30,10 @@ java_bin=java
 if [[ -n "${JAVA_HOME:-}" ]]; then
     java_bin="$JAVA_HOME/bin/java"
 fi
-"$java_bin" --enable-preview --enable-native-access=ALL-UNNAMED,javafx.graphics \
+# Avoid native NVIDIA GLX crashes in the JavaFX ES2 renderer.
+# This affects UI rendering only; model computation still uses CUDA.
+prism_order="${JGPT_GUI_PRISM_ORDER:-sw}"
+echo "[GUI] JavaFX renderer: $prism_order"
+"$java_bin" "-Dprism.order=$prism_order" --enable-preview --enable-native-access=ALL-UNNAMED,javafx.graphics \
     --module-path "$module_path" --add-modules javafx.controls,jdk.incubator.vector \
     "-Djgpt.root=$PWD" -cp "$runtime_path" com.veles.llm.jgpt.gui.JgptGui

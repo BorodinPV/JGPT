@@ -1,5 +1,6 @@
 package com.veles.llm.jgpt.cuda;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.veles.llm.jgpt.GpuFloatBuffer;
@@ -53,16 +54,18 @@ class FusedKernelParityRoadmapTest {
             TensorOpsGPU.rmsNormGpuDevice(dX, dG, eps, normSplit, rows, dModel);
             TensorOpsGPU.matmulGpuDevice(normSplit, dW, logitsSplit, rows, dModel, vocab);
 
-            boolean usedFused = true;
-            try {
-                TensorOpsGPU.rmsNormMatmulLmHeadGpuDevice(
-                        dX, dG, eps, normFused, dW, logitsFused, rows, dModel, vocab, TensorOpsGPU.useFp16Matmul());
-            } catch (Throwable _) {
-                usedFused = false;
-                TensorOpsGPU.rmsNormGpuDevice(dX, dG, eps, normFused, rows, dModel);
-                TensorOpsGPU.matmulGpuDevice(normFused, dW, logitsFused, rows, dModel, vocab);
-            }
+            float[] poisonedNorm = new float[(int) plane];
+            java.util.Arrays.fill(poisonedNorm, Float.NaN);
+            normFused.copyFrom(poisonedNorm, 0, poisonedNorm.length);
+            TensorOpsGPU.rmsNormMatmulLmHeadGpuDevice(
+                    dX, dG, eps, normFused, dW, logitsFused, rows, dModel, vocab, TensorOpsGPU.useFp16Matmul());
             TensorOpsGPU.synchronizeStream();
+
+            float[] splitActivations = new float[(int) plane];
+            float[] fusedActivations = new float[(int) plane];
+            normSplit.copyTo(splitActivations, 0, splitActivations.length);
+            normFused.copyTo(fusedActivations, 0, fusedActivations.length);
+            assertArrayEquals(splitActivations, fusedActivations, 0f, "RMSNorm activations saved for backward");
 
             float[] hostSplit = new float[(int) logitElems];
             float[] hostFused = new float[(int) logitElems];
@@ -80,8 +83,6 @@ class FusedKernelParityRoadmapTest {
                             + maxAbs
                             + " (tol "
                             + tol
-                            + ", fusedJNI="
-                            + usedFused
                             + ", fp16Matmul="
                             + TensorOpsGPU.useFp16Matmul()
                             + ")");

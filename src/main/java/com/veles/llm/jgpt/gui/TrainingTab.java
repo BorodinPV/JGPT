@@ -25,10 +25,13 @@ import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListView;
 import javafx.scene.control.ProgressBar;
+import javafx.scene.control.ScrollPane;
 import javafx.scene.control.TitledPane;
 import javafx.scene.control.Tooltip;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
+import javafx.scene.layout.TilePane;
+import javafx.scene.layout.FlowPane;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
 import javafx.scene.layout.VBox;
@@ -87,7 +90,7 @@ final class TrainingTab extends BorderPane {
     TrainingTab(ProjectPaths paths, TrainingProcess proc, List<TrainRun> runs) {
         this.paths = paths;
         this.proc = proc;
-        setPadding(new Insets(10));
+        setPadding(new Insets(14));
         setTop(buildControls(runs));
         setCenter(buildCenter());
         poller.scheduleAtFixedRate(this::pollSafe, 0, 2, TimeUnit.SECONDS);
@@ -128,8 +131,7 @@ final class TrainingTab extends BorderPane {
         runBox.valueProperty().addListener((_, _, r) -> presetInfo.setText(describe(r)));
         presetInfo.setText(describe(runBox.getValue()));
 
-        HBox row1 = new HBox(10, new Label("Запуск:"), runBox, freshBox, restartBox, rebuildBox, spacer(), startBtn, stopBtn, killBtn);
-        row1.setAlignment(Pos.CENTER_LEFT);
+        FlowPane row1 = new FlowPane(10, 8, new Label("Запуск:"), runBox, freshBox, restartBox, rebuildBox, startBtn, stopBtn, killBtn);
         presetInfo.setWrapText(true);
         procLabel.setWrapText(true);
         procLabel.getStyleClass().add("muted");
@@ -157,19 +159,19 @@ final class TrainingTab extends BorderPane {
         return r.ckptDir().getFileName() + "  /  " + r.logFile().getFileName();
     }
 
-    private VBox buildCenter() {
-        HBox stats =
-                new HBox(
-                        10,
+    private ScrollPane buildCenter() {
+        TilePane stats =
+                new TilePane(
+                        10, 10,
                         card("ШАГ", stepValue, stepSub),
                         card("ЭПОХА", epochValue, epochSub),
                         card("TRAIN LOSS", trainValue, trainSub),
                         card("VAL LOSS", valValue, valSub),
                         card("PERPLEXITY", pplValue, pplSub),
                         card("ТОКЕНОВ/С", speedValue, speedSub));
-        for (var n : stats.getChildren()) {
-            HBox.setHgrow(n, Priority.ALWAYS);
-        }
+        stats.setPrefColumns(3);
+        stats.prefTileWidthProperty().bind(widthProperty().subtract(80).divide(3));
+        stats.setTileAlignment(Pos.TOP_LEFT);
 
         progress.setMaxWidth(Double.MAX_VALUE);
         progress.setPrefHeight(12);
@@ -190,7 +192,13 @@ final class TrainingTab extends BorderPane {
         pplChart.getData().add(pplSeries);
         pplChart.setLegendVisible(false);
 
-        HBox charts = new HBox(10, lossChart, pplChart);
+        VBox lossPanel = chartPanel("ОБУЧЕНИЕ И ВАЛИДАЦИЯ", lossChart);
+        VBox pplPanel = chartPanel("КАЧЕСТВО МОДЕЛИ / PERPLEXITY", pplChart);
+        HBox charts = new HBox(10, lossPanel, pplPanel);
+        HBox.setHgrow(lossPanel, Priority.ALWAYS);
+        HBox.setHgrow(pplPanel, Priority.ALWAYS);
+        lossPanel.setPrefWidth(0);
+        pplPanel.setPrefWidth(0);
         HBox.setHgrow(lossChart, Priority.ALWAYS);
         HBox.setHgrow(pplChart, Priority.ALWAYS);
         lossChart.setPrefWidth(0);
@@ -212,7 +220,23 @@ final class TrainingTab extends BorderPane {
         consolePane.setAnimated(false);
 
         VBox center = new VBox(10, stats, progCard, charts, consolePane);
-        return center;
+        ScrollPane scroll = new ScrollPane(center);
+        scroll.setFitToWidth(true);
+        scroll.setStyle("-fx-background-color: transparent; -fx-background: " + Theme.BG + ";");
+        return scroll;
+    }
+
+    private static VBox chartPanel(String title, LineChart<Number, Number> chart) {
+        Label heading = new Label(title);
+        heading.getStyleClass().add("section-heading");
+        heading.setMaxWidth(Double.MAX_VALUE);
+        VBox panel = new VBox(heading, chart);
+        panel.getStyleClass().add("chart-panel");
+        panel.setMinWidth(0);
+        chart.setMinWidth(0);
+        chart.setPrefHeight(310);
+        VBox.setVgrow(chart, Priority.ALWAYS);
+        return panel;
     }
 
     private static LineChart<Number, Number> chart(String x, String y) {
@@ -235,6 +259,7 @@ final class TrainingTab extends BorderPane {
         t.getStyleClass().add("card-title");
         VBox box = new VBox(2, t, value, sub);
         box.getStyleClass().add("card");
+        box.setMaxWidth(Double.MAX_VALUE);
         return box;
     }
 

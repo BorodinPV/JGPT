@@ -1,6 +1,7 @@
 package com.veles.llm.jgpt.ops;
 
 import com.veles.llm.jgpt.GpuFloatBuffer;
+import com.veles.llm.jgpt.GpuHalfBuffer;
 
 /**
  * Thread-local scratch для fused backward FFN + второй RMSNorm на GPU.
@@ -25,6 +26,8 @@ final class GpuBlockWorkspace {
     private int cachedRows = -1;
     private int cachedDModel;
     private int cachedDInt;
+    private boolean cachedHalfSwiGluGradients;
+    private boolean cachedDirectHalfSwiGlu;
 
     private GpuFloatBuffer xFlat;
     private GpuFloatBuffer gradOut;
@@ -42,6 +45,8 @@ final class GpuBlockWorkspace {
     private GpuFloatBuffer dH1;
     private GpuFloatBuffer dGateSwish;
     private GpuFloatBuffer dGate;
+    private GpuHalfBuffer dH1Half;
+    private GpuHalfBuffer dGateHalf;
     private GpuFloatBuffer dSig;
     private GpuFloatBuffer dXNorm2;
     private GpuFloatBuffer dXTmp;
@@ -73,6 +78,11 @@ final class GpuBlockWorkspace {
     }
 
     void ensureFfnNorm2(int rows, int dModel, int dInt) {
+        ensureFfnNorm2(rows, dModel, dInt, false, false);
+    }
+
+    void ensureFfnNorm2(
+            int rows, int dModel, int dInt, boolean halfSwiGluGradients, boolean directHalfSwiGlu) {
         if (rows <= 0 || dModel <= 0 || dInt <= 0) {
             throw new IllegalArgumentException(
                     "rows, dModel, dInt must be positive: rows="
@@ -82,10 +92,13 @@ final class GpuBlockWorkspace {
                             + ", dInt="
                             + dInt);
         }
-        if (rows == cachedRows && dModel == cachedDModel && dInt == cachedDInt) {
+        if (rows == cachedRows && dModel == cachedDModel && dInt == cachedDInt
+                && halfSwiGluGradients == cachedHalfSwiGluGradients
+                && directHalfSwiGlu == cachedDirectHalfSwiGlu) {
             return;
         }
 
+        cachedRows = -1;
         closeAllGpuBuffers();
 
         long rowPlane = GpuBufferUtils.mulExact("rows*dModel", (long) rows, (long) dModel);
@@ -100,16 +113,23 @@ final class GpuBlockWorkspace {
         w1 = GpuBufferUtils.ensure(w1, w1Size);
         w2 = GpuBufferUtils.ensure(w2, w2Size);
         w3 = GpuBufferUtils.ensure(w3, w1Size);
-        h1 = GpuBufferUtils.ensure(h1, rowDInt);
-        gate = GpuBufferUtils.ensure(gate, rowDInt);
-        sig = GpuBufferUtils.ensure(sig, rowDInt);
-        gateSwish = GpuBufferUtils.ensure(gateSwish, rowDInt);
-        hAct = GpuBufferUtils.ensure(hAct, rowDInt);
+        if (!directHalfSwiGlu) {
+            h1 = GpuBufferUtils.ensure(h1, rowDInt);
+            gate = GpuBufferUtils.ensure(gate, rowDInt);
+            sig = GpuBufferUtils.ensure(sig, rowDInt);
+            gateSwish = GpuBufferUtils.ensure(gateSwish, rowDInt);
+            hAct = GpuBufferUtils.ensure(hAct, rowDInt);
+        }
         dHact = GpuBufferUtils.ensure(dHact, rowDInt);
-        dH1 = GpuBufferUtils.ensure(dH1, rowDInt);
-        dGateSwish = GpuBufferUtils.ensure(dGateSwish, rowDInt);
-        dGate = GpuBufferUtils.ensure(dGate, rowDInt);
-        dSig = GpuBufferUtils.ensure(dSig, rowDInt);
+        if (halfSwiGluGradients) {
+            dH1Half = GpuBufferUtils.ensureHalf(dH1Half, rowDInt);
+            dGateHalf = GpuBufferUtils.ensureHalf(dGateHalf, rowDInt);
+        } else {
+            dH1 = GpuBufferUtils.ensure(dH1, rowDInt);
+            dGateSwish = GpuBufferUtils.ensure(dGateSwish, rowDInt);
+            dGate = GpuBufferUtils.ensure(dGate, rowDInt);
+            dSig = GpuBufferUtils.ensure(dSig, rowDInt);
+        }
         dXNorm2 = GpuBufferUtils.ensure(dXNorm2, rowPlane);
         dXTmp = GpuBufferUtils.ensure(dXTmp, rowPlane);
         dXRes1 = GpuBufferUtils.ensure(dXRes1, rowPlane);
@@ -121,9 +141,13 @@ final class GpuBlockWorkspace {
         cachedRows = rows;
         cachedDModel = dModel;
         cachedDInt = dInt;
+        cachedHalfSwiGluGradients = halfSwiGluGradients;
+        cachedDirectHalfSwiGlu = directHalfSwiGlu;
     }
 
     private void closeAllGpuBuffers() {
+        dH1Half = GpuBufferUtils.closeAndNull(dH1Half);
+        dGateHalf = GpuBufferUtils.closeAndNull(dGateHalf);
         GpuFloatBuffer[] buffers = {
             xFlat,
             gradOut,
@@ -233,6 +257,14 @@ final class GpuBlockWorkspace {
 
     GpuFloatBuffer getDH1() {
         return dH1;
+    }
+
+    GpuHalfBuffer getDH1Half() {
+        return dH1Half;
+    }
+
+    GpuHalfBuffer getDGateHalf() {
+        return dGateHalf;
     }
 
     GpuFloatBuffer getDGateSwish() {

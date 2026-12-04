@@ -2,6 +2,8 @@ package com.veles.llm.jgpt.tts;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
+
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 
 class AcousticAlignmentTest {
@@ -38,6 +40,23 @@ class AcousticAlignmentTest {
         float[][] mel = {frame(1), frame(2), frame(3), frame(4)};
         var alignment = AcousticAlignment.transfer(mel, new int[]{1, 2, 1}, mel);
         assertArrayEquals(new int[]{1, 2, 1}, alignment.durations());
+    }
+
+    @Test
+    void detectsLevelOnlyTransitionWithDifferentRecordingGain() {
+        float low = -2.2126973f;
+        float high = -2.2898583f;
+        float gain = -.44850397f;
+        float[][] reference = levelStep(low, high, 5);
+        float[][] recording = levelStep(low + gain, high + gain, 7);
+        var alignment = AcousticAlignment.transfer(reference, new int[]{5, 7}, recording);
+        assertArrayEquals(new int[]{7, 5}, alignment.durations());
+    }
+
+    private static float[][] levelStep(float low, float high, int edge) {
+        float[][] mel = new float[12][80];
+        for (int i = 0; i < mel.length; i++) Arrays.fill(mel[i], i < edge ? low : high);
+        return mel;
     }
 
     private static float[] frame(int component) {

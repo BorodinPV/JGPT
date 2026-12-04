@@ -12,7 +12,7 @@ Launchers are split by OS. Shared helpers (Python) stay in this directory.
 | `windows/jgpt-train-12L-768-sft-core.ps1` | Windows | Third stage (`env/12L-768-sft-core.env`, `data/sft/core`): facts without bare yes/no, probe questions repeated 24×. Seeds `wide_12L_768_sft_facts/model_best.bin` into `checkpoints/wide_12L_768_sft_core` |
 | `windows/jgpt-train-12L-768-sft-wide.ps1` | Windows | Wider SFT (`env/12L-768-sft-wide.env`, `data/sft/wide`, ~35k dialogs including 2500 grandmaster explanations). Seeds chat `wide_12L_768_sft/model_best.bin` into `checkpoints/wide_12L_768_sft_wide`. Chat from that dir's `model_best.bin` |
 | `linux/jgpt-train-12L-768.sh` | Linux | 12L-768 pretrain, token cache, heap 8 GiB; `--data-dir`, `--check`, `--no-build` |
-| `linux/jgpt-gui.sh` | Linux | JavaFX monitoring and chat using compiled classes |
+| `linux/jgpt-gui.sh` | Linux | JavaFX monitoring and chat using compiled classes; software UI rendering by default to avoid NVIDIA GLX crashes (`JGPT_GUI_PRISM_ORDER` overrides it, CUDA computation unaffected) |
 | `linux/jgpt-reeval.sh` | Linux | Checkpoint evaluation with legacy64/sample/full; incremental JSONL |
 | `prepare-ru-wiki.py` | Python | Verify Parquet SHA-256 and export each article as UTF-8 TXT |
 | `linux/jgpt-train-28L-wide.sh` | Linux | Wide 28L pretrain (`env/28L-wide-pretrain.env`: full CE, `<eos>`-packed docs, doc-level val, dropout 0.1) |
@@ -72,3 +72,36 @@ From the repo root:
 ```
 
 Common launcher flags: `--no-build` (skip CUDA rebuild), `--fresh` (archive the preset's checkpoint dir to `*_prev_backup`, start from scratch), `--restart-plan` (keep weights + Adam from the newest checkpoint, reset step / LR schedule / epoch / best; `JGPT_FINETUNE=1` for that run only). Resume needs no flags: the trainer loads the newest of `checkpoint_final / step_N / epoch_N / best` by `globalStep`.
+
+## Scratch TTS on Linux
+
+The acoustic model starts from random weights. Java prepares the recordings and handles
+checkpoints. The CUDA backend uses Rust, cuBLAS and CUDA kernels for the acoustic
+convolutions and activations. It requires the JDK, Maven, Rust and the CUDA Toolkit.
+The CPU backend is the default.
+
+From the repository root, reuse a completed preparation in a new run directory:
+
+```bash
+JGPT_TTS_BACKEND=cuda bash scripts/linux/jgpt-train-tts-scratch.sh prepared \
+  checkpoints/tts-ruslan-java-scratch-parallel checkpoints/my-tts-cuda-run 6 0.003
+
+bash scripts/linux/jgpt-train-tts-scratch.sh speak \
+  checkpoints/my-tts-cuda-run checkpoints/my-tts-cuda-run/sample.wav 'Над рекой поднимался туман.'
+```
+
+With a downloaded but unprepared corpus, use `train CORPUS_DIR NEW_RUN_DIR EPOCHS LEARNING_RATE`.
+Preparation progress, validation and per-epoch wall time are recorded in the run's `train.log`.
+The wall time includes validation and checkpoint creation.
+
+`bash scripts/linux/jgpt-test-tts-cuda.sh` checks the CUDA training step against Java.
+`bash scripts/linux/jgpt-compare-tts-runs.sh RUN_A RUN_B NEW_OUTPUT_DIR` compares runs
+with the same training inputs and selected epoch. It writes held-out mel metrics and
+four WAV pairs with sample-level differences.
+
+For the existing Java speech alphabet, `aligned DATA_DIR FRONTEND_DIR NEW_RUN_DIR EPOCHS LEARNING_RATE`
+reuses the recorded mel frames and aligned symbol spans in `train.bin` and `holdout.bin`.
+Both the acoustic model and the contextual duration predictor start from new weights.
+`speak-aligned RUN_DIR FRONTEND_DIR OUTPUT.wav TEXT` uses that run's two trained
+models with the supplied text frontend and its HiFi-GAN. Set `JGPT_TTS_OPTIMIZER=adamw`
+to use the project CUDA AdamW with the CUDA backend. The default acoustic optimizer is SGD.

@@ -115,6 +115,19 @@ static size_t jgpt_colmajor_operand_elems(
     return (size_t) batchCount * (size_t) stride;
 }
 
+// A and B have already been rounded to half. Preserve the FP32 output,
+// accumulation order of each GEMM, and row-major interface.
+static cublasStatus_t jgpt_cublas_gemm_half_inputs(
+        cublasHandle_t handle, cublasOperation_t opA, cublasOperation_t opB,
+        int M, int K, int N, const __half* A, const __half* B,
+        float* C, float alpha, float beta) {
+    const int lda = opA == CUBLAS_OP_T ? M : K;
+    const int ldb = opB == CUBLAS_OP_T ? K : N;
+    return cublasGemmEx(handle, opB, opA, N, M, K, &alpha,
+            B, CUDA_R_16F, ldb, A, CUDA_R_16F, lda, &beta, C, CUDA_R_32F, N,
+            CUBLAS_COMPUTE_32F_FAST_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+}
+
 cublasStatus_t jgpt_cublas_device_gemm_rowmajor(
         cublasHandle_t handle,
         int transposeA,
@@ -154,26 +167,7 @@ cublasStatus_t jgpt_cublas_device_gemm_rowmajor(
     } else {
         launch_float_to_half_n(B, Bh, nelemB);
     }
-    return cublasGemmEx(
-            handle,
-            opB,
-            opA,
-            N,
-            M,
-            K,
-            &alpha,
-            Bh,
-            CUDA_R_16F,
-            ldb,
-            Ah,
-            CUDA_R_16F,
-            lda,
-            &beta,
-            C,
-            CUDA_R_32F,
-            N,
-            CUBLAS_COMPUTE_32F_FAST_16F,
-            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    return jgpt_cublas_gemm_half_inputs(handle, opA, opB, M, K, N, Ah, Bh, C, alpha, beta);
 }
 
 cublasStatus_t jgpt_cublas_device_gemm_rowmajor_ah(
@@ -197,8 +191,6 @@ cublasStatus_t jgpt_cublas_device_gemm_rowmajor_ah(
     }
     cublasOperation_t opA = transposeA ? CUBLAS_OP_T : CUBLAS_OP_N;
     cublasOperation_t opB = transposeB ? CUBLAS_OP_T : CUBLAS_OP_N;
-    int lda = transposeA ? M : K;
-    int ldb = transposeB ? K : N;
     const size_t nelemB = (size_t) K * (size_t) N;
     if (jgpt_alloc_n_elem_overflows(nelemB, sizeof(__half))) {
         return CUBLAS_STATUS_ALLOC_FAILED;
@@ -217,26 +209,7 @@ cublasStatus_t jgpt_cublas_device_gemm_rowmajor_ah(
     } else {
         launch_float_to_half_n(B, Bh, nelemB);
     }
-    return cublasGemmEx(
-            handle,
-            opB,
-            opA,
-            N,
-            M,
-            K,
-            &alpha,
-            Bh,
-            CUDA_R_16F,
-            ldb,
-            A,
-            CUDA_R_16F,
-            lda,
-            &beta,
-            C,
-            CUDA_R_32F,
-            N,
-            CUBLAS_COMPUTE_32F_FAST_16F,
-            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    return jgpt_cublas_gemm_half_inputs(handle, opA, opB, M, K, N, A, Bh, C, alpha, beta);
 }
 
 cublasStatus_t jgpt_cublas_device_gemm_strided_colmajor(

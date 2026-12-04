@@ -228,6 +228,17 @@ public final class GpuFloatBuffer implements AutoCloseable {
         nativeCopyDtoD(src.devicePtr, devicePtr, len);
     }
 
+    /** Копирует {@code len} float с произвольного device-указателя. */
+    public void copyFromDevicePointer(long srcDevicePtr, int len) {
+        checkOpen();
+        if (srcDevicePtr == 0L || len < 0 || len > numFloats) {
+            throw new IllegalArgumentException(
+                    "copyFromDevicePointer range invalid: src=" + srcDevicePtr + ", len=" + len
+                            + ", dst.numFloats=" + numFloats);
+        }
+        nativeCopyDtoD(srcDevicePtr, devicePtr, len);
+    }
+
     /**
      * Прямой ByteBuffer (heap buffers не поддерживаются): копирует {@code numBytes} байт
      * в начало GPU-буфера (смещение {@code byteOffset} в буфере).

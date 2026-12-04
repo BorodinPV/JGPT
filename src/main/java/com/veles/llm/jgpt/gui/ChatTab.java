@@ -33,6 +33,7 @@ final class ChatTab extends BorderPane {
     private final ProjectPaths paths;
     private final ModelCatalog catalog;
     private final ChatEngine engine;
+    private final ChatSpeech speech;
 
     private final ComboBox<ModelCatalog.ModelEntry> modelBox = new ComboBox<>();
     private final Button loadBtn = new Button("Загрузить");
@@ -54,12 +55,15 @@ final class ChatTab extends BorderPane {
 
     private final List<ChatEngine.Turn> history = new ArrayList<>();
     private TextArea currentAnswer;
+    private Button currentSpeak;
+    private Button playingButton;
     private boolean generating;
 
     ChatTab(ProjectPaths paths, ModelCatalog catalog, ChatEngine engine) {
         this.paths = paths;
         this.catalog = catalog;
         this.engine = engine;
+        this.speech = new ChatSpeech(paths);
         setPadding(new Insets(10));
         setTop(buildModelBar());
         setCenter(buildCenter());
@@ -121,6 +125,7 @@ final class ChatTab extends BorderPane {
         stopBtn.setOnAction(_ -> engine.cancelGeneration());
         stopBtn.setDisable(true);
         clearBtn.setOnAction(_ -> {
+            speech.stop();
             history.clear();
             transcript.getChildren().clear();
         });
@@ -281,8 +286,9 @@ final class ChatTab extends BorderPane {
                 Label errLabel = new Label("ошибка генерации: " + c.getMessage());
                 errLabel.getStyleClass().add("red");
                 transcript.getChildren().add(errLabel);
-                history.remove(history.size() - 1);
+                if (!history.isEmpty()) history.remove(history.size() - 1);
                 currentAnswer = null;
+                currentSpeak = null;
                 return;
             }
             String a = answer == null ? "" : answer;
@@ -296,7 +302,9 @@ final class ChatTab extends BorderPane {
             if (currentAnswer != null && currentAnswer.getParent() instanceof VBox card) {
                 card.getChildren().add(meta);
             }
+            if (currentSpeak != null) currentSpeak.setDisable(a.isBlank());
             currentAnswer = null;
+            currentSpeak = null;
         }));
     }
 
@@ -319,8 +327,39 @@ final class ChatTab extends BorderPane {
         if (user) {
             card.getStyleClass().add("chat-msg-user");
         }
+        if (!user) {
+            Button speak = new Button("Озвучить");
+            speak.setDisable(body == null || body.isBlank());
+            speak.setOnAction(_ -> toggleSpeech(area.getText(), speak, card));
+            head.getChildren().add(head.getChildren().size() - 1, speak);
+            currentSpeak = speak;
+        }
         transcript.getChildren().add(card);
         return area;
+    }
+
+    private void toggleSpeech(String text, Button button, VBox card) {
+        if (playingButton == button) {
+            speech.stop();
+            return;
+        }
+        if (playingButton != null) return;
+        playingButton = button;
+        button.setText("Стоп озвучки");
+        speech.play(text, failure -> Platform.runLater(() -> {
+            playingButton = null;
+            button.setText("Озвучить");
+            if (failure != null && card.getParent() != null) {
+                Label message = new Label("Ошибка озвучки: " + failure.getMessage());
+                message.setWrapText(true);
+                message.getStyleClass().add("red");
+                card.getChildren().add(message);
+            }
+        }));
+    }
+
+    void shutdown() {
+        speech.stop();
     }
 
     private static TextArea bubble(String body) {

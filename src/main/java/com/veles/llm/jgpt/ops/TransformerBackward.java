@@ -927,6 +927,74 @@ public final class TransformerBackward {
                 && !Boolean.getBoolean("jgpt.fp16.ahDisabled");
     }
 
+    private static native int ffnBackwardGemmReuseHalf(
+            long gradient, long weights, long activation, long firstOutput, long weightGradient,
+            int rows, int dModel, int dInt, boolean outputProjection, float beta);
+
+    private static native int ffnSwiGluBackwardHalf(
+            long upstream, long hidden, long gate, long dHiddenHalf, long dGateHalf,
+            long w1, long w3, long xNormHalf, long dx, long dw1, long dw3,
+            int rows, int dModel, int dInt);
+
+    private static native boolean fusedFp16BackwardAvailable();
+
+    private static final class FusedFp16Backward {
+        private static final boolean AVAILABLE = fusedFp16BackwardAvailable();
+    }
+
+    private static boolean fusedFp16BackwardEnabled(BlockActivationCacheDevice cache) {
+        return Boolean.getBoolean("jgpt.backward.fusedFp16")
+                && ahPathEnabled(cache)
+                && FusedFp16Backward.AVAILABLE;
+    }
+
+    private static boolean rmsNormHalfBackwardEnabled(BlockActivationCacheDevice cache) {
+        return Boolean.getBoolean("jgpt.backward.rmsNormHalf")
+                && cache.dModel() >= 64
+                && cache.isFp16ActivationStorage()
+                && FusedFp16Backward.AVAILABLE;
+    }
+
+    private static native boolean rmsNormBackwardHalf(
+            long gradOut, long inputHalf, long gamma, float eps, long dx,
+            long dGamma, long residual, int rows, int dModel, boolean residualAfterNorm);
+
+    private static void runRmsNormBackwardHalf(
+            GpuFloatBuffer gradOut, long inputHalf, GpuFloatBuffer gamma, GpuFloatBuffer dx,
+            GpuFloatBuffer dGamma, GpuFloatBuffer residual, int rows, int dModel, boolean residualAfterNorm) {
+        if (!rmsNormBackwardHalf(gradOut.devicePointer(), inputHalf, gamma.devicePointer(), TensorOpsGPU.rmsNormEps(),
+                dx.devicePointer(), dGamma.devicePointer(), residual.devicePointer(), rows, dModel, residualAfterNorm)) {
+            throw new IllegalStateException("RMSNorm backward with FP16 cache failed");
+        }
+    }
+
+    private static native int ffnBackwardFp16(
+            long gradOut, long h1, long gate, long xNorm, long w1, long w2, long w3,
+            long dHAct, long dH1, long dGate, long dx, long dw1, long dw2, long dw3,
+            int rows, int dModel, int dInt);
+
+    private static native boolean splitAttentionGradFp16(long src, long dst, int batch, int seq, int heads);
+
+    private static native int attentionQkvBackwardFp16(
+            long dQ, long dK, long dV, long xNorm, long wq, long wk, long wv,
+            long dx, long dwq, long dwk, long dwv, int batch, int seq, int heads);
+
+    private static native int ffnBackwardFp16Accumulate(
+            long gradOut, long h1, long gate, long xNorm, long w1, long w2, long w3,
+            long dHAct, long dH1, long dGate, long dx, long dw1, long dw2, long dw3,
+            int rows, int dModel, int dInt, float betaDw1, float betaDw2, float betaDw3);
+
+    private static native int attentionQkvBackwardFp16Accumulate(
+            long dQ, long dK, long dV, long xNorm, long wq, long wk, long wv,
+            long dx, long dwq, long dwk, long dwv, int batch, int seq, int heads,
+            float betaDwq, float betaDwk, float betaDwv, long concat, long gradOut, long dwo, float betaDwo);
+
+    private static void checkBackwardGemm(String stage, int status) {
+        if (status != 0) {
+            throw new IllegalStateException(stage + " failed with cuBLAS status " + status);
+        }
+    }
+
     private static void fusedFfnNormResidualBackwardGpuDevice(
             GpuFloatBuffer dGradOut,
             BlockActivationCacheDevice cache,
@@ -949,32 +1017,44 @@ public final class TransformerBackward {
 
         GpuBlockWorkspace ws = GpuBlockWorkspace.local();
         synchronized (ws.exclusiveUseLock()) {
-            ws.ensureFfnNorm2(rows, dModel, dInt);
+            boolean rmsNormHalf = rmsNormHalfBackwardEnabled(cache);
+            boolean directHalfSwiGlu = fusedFp16BackwardEnabled(cache);
+            boolean directWeightGrad = directHalfSwiGlu && Boolean.getBoolean("jgpt.backward.directWeightGrad");
+            boolean useSwiGluHalf = directHalfSwiGlu
+                    || (Boolean.getBoolean("jgpt.ffn.swigluHalfOutput") && ahPathEnabled(cache));
+            ws.ensureFfnNorm2(rows, dModel, dInt, useSwiGluHalf, directHalfSwiGlu);
             int plane = rows * dModel;
             ws.getGradOut().copyFromDevice(dGradOut, plane);
-            cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.X_RES1, ws.getXRes1(), plane);
+            if (!rmsNormHalf) {
+                cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.X_RES1, ws.getXRes1(), plane);
+                ws.getDXRes1().clear();
+            }
             if (!useResidentW) {
                 ws.getNormGamma().copyFrom(norm2.internalBuffer(), 0, dModel);
                 ws.getW1().copyFrom(W1.internalBuffer(), 0, dModel * dInt);
                 ws.getW2().copyFrom(W2.internalBuffer(), 0, dInt * dModel);
                 ws.getW3().copyFrom(W3.internalBuffer(), 0, dModel * dInt);
             }
-            cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.FFN_H1, ws.getH1(), rows * dInt);
-            cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.FFN_GATE, ws.getGate(), rows * dInt);
-            TensorOpsGPU.swigluActGpuDevice(ws.getH1(), ws.getGate(), ws.getHAct(), rows * dInt);
+            if (!directHalfSwiGlu) {
+                cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.FFN_H1, ws.getH1(), rows * dInt);
+                cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.FFN_GATE, ws.getGate(), rows * dInt);
+                TensorOpsGPU.swigluActGpuDevice(ws.getH1(), ws.getGate(), ws.getHAct(), rows * dInt);
 
-            ws.getDHact().clear();
-            ws.getDH1().clear();
-            ws.getDGateSwish().clear();
-            ws.getDGate().clear();
-            ws.getDSig().clear();
-            ws.getDXNorm2().clear();
+                // The fused path writes each GEMM destination with beta=0 before any accumulation.
+                ws.getDHact().clear();
+                ws.getDXNorm2().clear();
+                ws.getDW1().clear();
+                ws.getDW2().clear();
+                ws.getDW3().clear();
+            }
+            if (!useSwiGluHalf) {
+                ws.getDH1().clear();
+                ws.getDGateSwish().clear();
+                ws.getDGate().clear();
+                ws.getDSig().clear();
+            }
             ws.getDXTmp().clear();
-            ws.getDXRes1().clear();
             ws.getDNorm2().clear();
-            ws.getDW1().clear();
-            ws.getDW2().clear();
-            ws.getDW3().clear();
 
             /*
              * Градиент ветки FFN = dropout_mask ⊙ gradOut (та же маска, что в forward после W2); residual-часть
@@ -986,9 +1066,95 @@ public final class TransformerBackward {
                 GpuDropout.applyResidualBranch(ws.getGradOut(), ws.getDXTmp(), plane, GpuDropout.SITE_FFN);
                 gradFfnBranch = ws.getDXTmp();
             }
+            GpuFloatBuffer w1 = useResidentW ? ffnResident.w1() : ws.getW1();
+            GpuFloatBuffer w2 = useResidentW ? ffnResident.w2() : ws.getW2();
+            GpuFloatBuffer w3 = useResidentW ? ffnResident.w3() : ws.getW3();
+            if (directWeightGrad) {
+                accumulateFusedFfnWeightGradients(ws, cache, gradFfnBranch, w1, w2, w3,
+                        gradW1, gradW2, gradW3, rows, dModel, dInt);
+            } else if (directHalfSwiGlu) {
+                checkBackwardGemm("Fused FP16 FFN backward", ffnBackwardFp16(
+                        gradFfnBranch.devicePointer(),
+                        cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.FFN_H1),
+                        cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.FFN_GATE),
+                        cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.X_NORM2),
+                        w1.devicePointer(), w2.devicePointer(), w3.devicePointer(),
+                        ws.getDHact().devicePointer(), ws.getDH1Half().devicePointer(), ws.getDGateHalf().devicePointer(),
+                        ws.getDXNorm2().devicePointer(), ws.getDW1().devicePointer(),
+                        ws.getDW2().devicePointer(), ws.getDW3().devicePointer(), rows, dModel, dInt));
+            } else {
+                projectFfnGradients(ws, cache, gradFfnBranch, w1, w2, w3, rows, dModel, dInt, useSwiGluHalf);
+            }
+
+            GpuFloatBuffer gamma = useResidentW ? ffnResident.normGamma() : ws.getNormGamma();
+            if (rmsNormHalf) {
+                runRmsNormBackwardHalf(ws.getDXNorm2(), cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.X_RES1),
+                        gamma, dGradXRes1, ws.getDNorm2(), ws.getGradOut(), rows, dModel, false);
+            } else {
+                TensorOpsGPU.rmsNormBackwardResidualGpuDevice(
+                        ws.getDXNorm2(),
+                        ws.getXRes1(),
+                        gamma,
+                        TensorOpsGPU.rmsNormEps(),
+                        ws.getDXRes1(),
+                        ws.getDNorm2(),
+                        ws.getGradOut(),
+                        rows,
+                        dModel);
+
+                dGradXRes1.copyFromDevice(ws.getDXRes1(), rows * dModel);
+            }
+            GpuPendingGradients.accumulate(gradNorm2, ws.getDNorm2(), dModel);
+            if (!directWeightGrad) {
+                GpuPendingGradients.accumulate(gradW1, ws.getDW1(), dModel * dInt);
+                GpuPendingGradients.accumulate(gradW2, ws.getDW2(), dInt * dModel);
+                GpuPendingGradients.accumulate(gradW3, ws.getDW3(), dModel * dInt);
+            }
+        }
+    }
+
+    private static void accumulateFusedFfnWeightGradients(
+            GpuBlockWorkspace ws, BlockActivationCacheDevice cache, GpuFloatBuffer gradFfnBranch,
+            GpuFloatBuffer w1, GpuFloatBuffer w2, GpuFloatBuffer w3,
+            Tensor gradW1, Tensor gradW2, Tensor gradW3, int rows, int dModel, int dInt) {
+        try {
+            int length = dModel * dInt;
+            // W2 is launched first in JNI, then W1 and W3. Reserve in that order for aliased targets.
+            var dw2 = GpuPendingGradients.reserveGemmTarget(gradW2, length);
+            var dw1 = GpuPendingGradients.reserveGemmTarget(gradW1, length);
+            var dw3 = GpuPendingGradients.reserveGemmTarget(gradW3, length);
+            checkBackwardGemm("Fused FP16 FFN backward", ffnBackwardFp16Accumulate(
+                    gradFfnBranch.devicePointer(),
+                    cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.FFN_H1),
+                    cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.FFN_GATE),
+                    cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.X_NORM2),
+                    w1.devicePointer(), w2.devicePointer(), w3.devicePointer(),
+                    ws.getDHact().devicePointer(), ws.getDH1Half().devicePointer(), ws.getDGateHalf().devicePointer(),
+                    ws.getDXNorm2().devicePointer(), dw1.buffer().devicePointer(),
+                    dw2.buffer().devicePointer(), dw3.buffer().devicePointer(),
+                    rows, dModel, dInt, dw1.beta(), dw2.beta(), dw3.beta()));
+        } catch (RuntimeException | Error failure) {
+            GpuPendingGradients.discardDirtyPending();
+            throw failure;
+        }
+    }
+
+    private static void projectFfnGradients(
+            GpuBlockWorkspace ws, BlockActivationCacheDevice cache, GpuFloatBuffer gradFfnBranch,
+            GpuFloatBuffer w1, GpuFloatBuffer w2, GpuFloatBuffer w3,
+            int rows, int dModel, int dInt, boolean useSwiGluHalf) {
+        int plane = rows * dModel;
+        boolean reuseHalf = useSwiGluHalf
+                || (Boolean.getBoolean("jgpt.ffn.reuseFp16") && ahPathEnabled(cache));
+        if (reuseHalf) {
+            checkBackwardGemm("FP16 FFN backward", ffnBackwardGemmReuseHalf(
+                    gradFfnBranch.devicePointer(), w2.devicePointer(), ws.getHAct().devicePointer(),
+                    ws.getDHact().devicePointer(), ws.getDW2().devicePointer(),
+                    rows, dModel, dInt, true, 0f));
+        } else {
             TensorOpsGPU.matmulGpuDeviceEx(
                     gradFfnBranch,
-                    useResidentW ? ffnResident.w2() : ws.getW2(),
+                    w2,
                     ws.getDHact(),
                     rows,
                     dModel,
@@ -997,57 +1163,60 @@ public final class TransformerBackward {
                     true);
             TensorOpsGPU.matmulGpuDeviceEx(
                     ws.getHAct(), gradFfnBranch, ws.getDW2(), dInt, rows, dModel, true, false);
+        }
+        if (useSwiGluHalf) {
+            long xNorm2 = cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.X_NORM2);
+            checkBackwardGemm("FP16 FFN backward", ffnSwiGluBackwardHalf(
+                    ws.getDHact().devicePointer(), ws.getH1().devicePointer(), ws.getGate().devicePointer(),
+                    ws.getDH1Half().devicePointer(), ws.getDGateHalf().devicePointer(),
+                    w1.devicePointer(), w3.devicePointer(), xNorm2, ws.getDXNorm2().devicePointer(),
+                    ws.getDW1().devicePointer(), ws.getDW3().devicePointer(), rows, dModel, dInt));
+        } else {
             TensorOpsGPU.swigluBackwardGpuDevice(
                     ws.getDHact(), ws.getH1(), ws.getGate(), ws.getDH1(), ws.getDGate(), rows * dInt);
-
-            TensorOpsGPU.matmulGpuDeviceEx(
-                    ws.getDH1(),
-                    useResidentW ? ffnResident.w1() : ws.getW1(),
-                    ws.getDXNorm2(),
-                    rows,
-                    dInt,
-                    dModel,
-                    false,
-                    true);
-            TensorOpsGPU.matmulGpuDeviceEx(
-                    ws.getDGate(),
-                    useResidentW ? ffnResident.w3() : ws.getW3(),
-                    ws.getDXNorm2(),
-                    rows,
-                    dInt,
-                    dModel,
-                    false,
-                    true,
-                    1f);
-
-            // Шаг 4: A=X_NORM2 уже half в кэше → half-input GEMM (конвертируется только градиент B),
-            // без round-trip half→float→half. Guard: FP16-кэш + FP16 GEMM; иначе прежний float-путь.
-            if (ahPathEnabled(cache)) {
-                long xNorm2Ah = cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.X_NORM2);
-                TensorOpsGPU.matmulGpuDeviceExAh(xNorm2Ah, ws.getDH1(), ws.getDW1(), dModel, rows, dInt, true, false);
-                TensorOpsGPU.matmulGpuDeviceExAh(xNorm2Ah, ws.getDGate(), ws.getDW3(), dModel, rows, dInt, true, false);
+            if (reuseHalf) {
+                long xNorm2 = cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.X_NORM2);
+                checkBackwardGemm("FP16 FFN backward", ffnBackwardGemmReuseHalf(
+                        ws.getDH1().devicePointer(), w1.devicePointer(), xNorm2,
+                        ws.getDXNorm2().devicePointer(), ws.getDW1().devicePointer(),
+                        rows, dModel, dInt, false, 0f));
+                checkBackwardGemm("FP16 FFN backward", ffnBackwardGemmReuseHalf(
+                        ws.getDGate().devicePointer(), w3.devicePointer(), xNorm2,
+                        ws.getDXNorm2().devicePointer(), ws.getDW3().devicePointer(),
+                        rows, dModel, dInt, false, 1f));
             } else {
-                cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.X_NORM2, ws.getXFlat(), plane);
-                TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDH1(), ws.getDW1(), dModel, rows, dInt, true, false);
-                TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDGate(), ws.getDW3(), dModel, rows, dInt, true, false);
+                TensorOpsGPU.matmulGpuDeviceEx(
+                        ws.getDH1(),
+                        w1,
+                        ws.getDXNorm2(),
+                        rows,
+                        dInt,
+                        dModel,
+                        false,
+                        true);
+                TensorOpsGPU.matmulGpuDeviceEx(
+                        ws.getDGate(),
+                        w3,
+                        ws.getDXNorm2(),
+                        rows,
+                        dInt,
+                        dModel,
+                        false,
+                        true,
+                        1f);
+
+                // Шаг 4: A=X_NORM2 уже half в кэше → half-input GEMM (конвертируется только градиент B),
+                // без round-trip half→float→half. Guard: FP16-кэш + FP16 GEMM; иначе прежний float-путь.
+                if (ahPathEnabled(cache)) {
+                    long xNorm2Ah = cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.X_NORM2);
+                    TensorOpsGPU.matmulGpuDeviceExAh(xNorm2Ah, ws.getDH1(), ws.getDW1(), dModel, rows, dInt, true, false);
+                    TensorOpsGPU.matmulGpuDeviceExAh(xNorm2Ah, ws.getDGate(), ws.getDW3(), dModel, rows, dInt, true, false);
+                } else {
+                    cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.X_NORM2, ws.getXFlat(), plane);
+                    TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDH1(), ws.getDW1(), dModel, rows, dInt, true, false);
+                    TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDGate(), ws.getDW3(), dModel, rows, dInt, true, false);
+                }
             }
-
-            TensorOpsGPU.rmsNormBackwardResidualGpuDevice(
-                    ws.getDXNorm2(),
-                    ws.getXRes1(),
-                    useResidentW ? ffnResident.normGamma() : ws.getNormGamma(),
-                    TensorOpsGPU.rmsNormEps(),
-                    ws.getDXRes1(),
-                    ws.getDNorm2(),
-                    ws.getGradOut(),
-                    rows,
-                    dModel);
-
-            dGradXRes1.copyFromDevice(ws.getDXRes1(), rows * dModel);
-            GpuPendingGradients.accumulate(gradNorm2, ws.getDNorm2(), dModel);
-            GpuPendingGradients.accumulate(gradW1, ws.getDW1(), dModel * dInt);
-            GpuPendingGradients.accumulate(gradW2, ws.getDW2(), dInt * dModel);
-            GpuPendingGradients.accumulate(gradW3, ws.getDW3(), dModel * dInt);
         }
     }
 
@@ -1094,6 +1263,7 @@ public final class TransformerBackward {
             boolean useFlash = TensorOpsGPU.flashAttentionSupportsHeadDim(dHead);
             boolean tryHalfFaBwd =
                     useFlash && TensorOpsGPU.cudnnSdpaAvailable() && cache.isFp16ActivationStorage();
+            boolean fuseHalfQkv = tryHalfFaBwd && dHead == 64 && fusedFp16BackwardEnabled(cache);
             if (!tryHalfFaBwd) {
                 cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.ATTN_Q_HEADS, ws.getQHeads(), rows * dModel);
                 cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.ATTN_K_HEADS, ws.getKHeads(), rows * dModel);
@@ -1112,13 +1282,22 @@ public final class TransformerBackward {
                     dModel,
                     false,
                     true);
-            TensorOpsGPU.splitHeadsGpuDevice(
-                    ws.getGradConcat(), ws.getDHeads(), batch, seqLen, dModel, numHeads);
+            if (fuseHalfQkv) {
+                if (!splitAttentionGradFp16(ws.getGradConcat().devicePointer(), ws.getDOHalf().devicePointer(),
+                        batch, seqLen, numHeads)) {
+                    throw new IllegalStateException("Fused attention dO layout failed");
+                }
+            } else {
+                TensorOpsGPU.splitHeadsGpuDevice(
+                        ws.getGradConcat(), ws.getDHeads(), batch, seqLen, dModel, numHeads);
+            }
+            boolean halfBwd = false;
             if (useFlash) {
-                boolean halfBwd = tryHalfFaBwd;
-                if (halfBwd) {
-                    TensorOpsGPU.convertFloatDeviceToHalfDevice(
-                            ws.getDHeads().devicePointer(), ws.getDOHalf().devicePointer(), batchHeads * seqLen * dHead);
+                if (tryHalfFaBwd) {
+                    if (!fuseHalfQkv) {
+                        TensorOpsGPU.convertFloatDeviceToHalfDevice(
+                                ws.getDHeads().devicePointer(), ws.getDOHalf().devicePointer(), plane);
+                    }
                     halfBwd =
                             TensorOpsGPU.flashAttentionBackwardGpuDeviceResidentHalf(
                                     cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.ATTN_Q_HEADS),
@@ -1135,17 +1314,20 @@ public final class TransformerBackward {
                                     dHead,
                                     attScale,
                                     numHeads);
-                    if (halfBwd) {
-                        int n = batchHeads * seqLen * dHead;
+                    if (halfBwd && !fuseHalfQkv) {
                         TensorOpsGPU.convertHalfDeviceToFloatDevice(
-                                ws.getDQHalf().devicePointer(), ws.getGradQh().devicePointer(), n);
+                                ws.getDQHalf().devicePointer(), ws.getGradQh().devicePointer(), plane);
                         TensorOpsGPU.convertHalfDeviceToFloatDevice(
-                                ws.getDKHalf().devicePointer(), ws.getGradKh().devicePointer(), n);
+                                ws.getDKHalf().devicePointer(), ws.getGradKh().devicePointer(), plane);
                         TensorOpsGPU.convertHalfDeviceToFloatDevice(
-                                ws.getDVHalf().devicePointer(), ws.getGradVh().devicePointer(), n);
+                                ws.getDVHalf().devicePointer(), ws.getGradVh().devicePointer(), plane);
                     }
                 }
                 if (!halfBwd) {
+                    if (fuseHalfQkv) {
+                        TensorOpsGPU.splitHeadsGpuDevice(
+                                ws.getGradConcat(), ws.getDHeads(), batch, seqLen, dModel, numHeads);
+                    }
                     cache.copySlotToDeviceFloat(
                             BlockActivationCacheDevice.SlotId.ATTN_Q_HEADS, ws.getQHeads(), rows * dModel);
                     cache.copySlotToDeviceFloat(
@@ -1192,70 +1374,127 @@ public final class TransformerBackward {
                         false);
             }
 
-            ws.getQHeads().clear();
-            ws.getKHeads().clear();
-            TensorOpsGPU.applyRoPEBackwardGpuDevice(
-                    ws.getGradQh(), ws.getQHeads(), batch, numHeads, seqLen, dHead);
-            TensorOpsGPU.applyRoPEBackwardGpuDevice(
-                    ws.getGradKh(), ws.getKHeads(), batch, numHeads, seqLen, dHead);
-
-            TensorOpsGPU.concatHeadsGpuDevice(ws.getQHeads(), ws.getDQ(), batch, numHeads, seqLen, dHead);
-            TensorOpsGPU.concatHeadsGpuDevice(ws.getKHeads(), ws.getDK(), batch, numHeads, seqLen, dHead);
-            TensorOpsGPU.concatHeadsGpuDevice(ws.getGradVh(), ws.getDV(), batch, numHeads, seqLen, dHead);
-
-            TensorOpsGPU.matmulGpuDeviceEx(
-                    ws.getDQ(),
-                    useResidentW ? attnResident.wq() : ws.getWq(),
-                    ws.getGradX(),
-                    rows,
-                    dModel,
-                    dModel,
-                    false,
-                    true);
-            TensorOpsGPU.matmulGpuDeviceEx(
-                    ws.getDK(),
-                    useResidentW ? attnResident.wk() : ws.getWk(),
-                    ws.getGradX(),
-                    rows,
-                    dModel,
-                    dModel,
-                    false,
-                    true,
-                    1f);
-            TensorOpsGPU.matmulGpuDeviceEx(
-                    ws.getDV(),
-                    useResidentW ? attnResident.wv() : ws.getWv(),
-                    ws.getGradX(),
-                    rows,
-                    dModel,
-                    dModel,
-                    false,
-                    true,
-                    1f);
-
-            // Шаг 4: A=X_NORM1/ATTN_CONCAT уже half в кэше → half-input GEMM (конвертируется только градиент B).
-            if (ahPathEnabled(cache)) {
-                long xNorm1Ah = cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.X_NORM1);
-                TensorOpsGPU.matmulGpuDeviceExAh(xNorm1Ah, ws.getDQ(), ws.getGradWq(), dModel, rows, dModel, true, false);
-                TensorOpsGPU.matmulGpuDeviceExAh(xNorm1Ah, ws.getDK(), ws.getGradWk(), dModel, rows, dModel, true, false);
-                TensorOpsGPU.matmulGpuDeviceExAh(xNorm1Ah, ws.getDV(), ws.getGradWv(), dModel, rows, dModel, true, false);
-                long concatAh = cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.ATTN_CONCAT);
-                TensorOpsGPU.matmulGpuDeviceExAh(concatAh, ws.getGradOutFlat(), ws.getGradWo(), dModel, rows, dModel, true, false);
+            GpuFloatBuffer wq = useResidentW ? attnResident.wq() : ws.getWq();
+            GpuFloatBuffer wk = useResidentW ? attnResident.wk() : ws.getWk();
+            GpuFloatBuffer wv = useResidentW ? attnResident.wv() : ws.getWv();
+            boolean directWeightGrad = halfBwd && fuseHalfQkv && Boolean.getBoolean("jgpt.backward.directWeightGrad");
+            if (directWeightGrad) {
+                accumulateFusedAttentionWeightGradients(ws, cache, wq, wk, wv,
+                        gradWq, gradWk, gradWv, gradWo, batch, seqLen, numHeads, dModelSq);
             } else {
-                cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.X_NORM1, ws.getXFlat(), plane);
-                cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.ATTN_CONCAT, ws.getConcat(), plane);
-                TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDQ(), ws.getGradWq(), dModel, rows, dModel, true, false);
-                TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDK(), ws.getGradWk(), dModel, rows, dModel, true, false);
-                TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDV(), ws.getGradWv(), dModel, rows, dModel, true, false);
-                TensorOpsGPU.matmulGpuDeviceEx(
-                        ws.getConcat(), ws.getGradOutFlat(), ws.getGradWo(), dModel, rows, dModel, true, false);
+                if (halfBwd && fuseHalfQkv) {
+                    checkBackwardGemm("Fused FP16 QKV backward", attentionQkvBackwardFp16(
+                            ws.getDQHalf().devicePointer(), ws.getDKHalf().devicePointer(), ws.getDVHalf().devicePointer(),
+                            cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.X_NORM1),
+                            wq.devicePointer(), wk.devicePointer(), wv.devicePointer(),
+                            ws.getGradX().devicePointer(), ws.getGradWq().devicePointer(),
+                            ws.getGradWk().devicePointer(), ws.getGradWv().devicePointer(), batch, seqLen, numHeads));
+                } else {
+                    projectAttentionGradients(ws, cache, wq, wk, wv, numHeads, dHead);
+                }
+                if (ahPathEnabled(cache)) {
+                    long concatAh = cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.ATTN_CONCAT);
+                    TensorOpsGPU.matmulGpuDeviceExAh(concatAh, ws.getGradOutFlat(), ws.getGradWo(), dModel, rows, dModel, true, false);
+                } else {
+                    cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.ATTN_CONCAT, ws.getConcat(), plane);
+                    TensorOpsGPU.matmulGpuDeviceEx(
+                            ws.getConcat(), ws.getGradOutFlat(), ws.getGradWo(), dModel, rows, dModel, true, false);
+                }
             }
 
             dGradX.copyFromDevice(ws.getGradX(), rows * dModel);
-            GpuPendingGradients.accumulate(gradWq, ws.getGradWq(), dModel * dModel);
-            GpuPendingGradients.accumulate(gradWk, ws.getGradWk(), dModel * dModel);
-            GpuPendingGradients.accumulate(gradWv, ws.getGradWv(), dModel * dModel);
-            GpuPendingGradients.accumulate(gradWo, ws.getGradWo(), dModel * dModel);
+            if (!directWeightGrad) {
+                GpuPendingGradients.accumulate(gradWq, ws.getGradWq(), dModel * dModel);
+                GpuPendingGradients.accumulate(gradWk, ws.getGradWk(), dModel * dModel);
+                GpuPendingGradients.accumulate(gradWv, ws.getGradWv(), dModel * dModel);
+                GpuPendingGradients.accumulate(gradWo, ws.getGradWo(), dModel * dModel);
+            }
+        }
+    }
+
+    private static void accumulateFusedAttentionWeightGradients(
+            GpuAttentionBackwardWorkspace ws, BlockActivationCacheDevice cache,
+            GpuFloatBuffer wq, GpuFloatBuffer wk, GpuFloatBuffer wv,
+            Tensor gradWq, Tensor gradWk, Tensor gradWv, Tensor gradWo,
+            int batch, int seqLen, int numHeads, int weightCount) {
+        try {
+            var dwq = GpuPendingGradients.reserveGemmTarget(gradWq, weightCount);
+            var dwk = GpuPendingGradients.reserveGemmTarget(gradWk, weightCount);
+            var dwv = GpuPendingGradients.reserveGemmTarget(gradWv, weightCount);
+            var dwo = GpuPendingGradients.reserveGemmTarget(gradWo, weightCount);
+            checkBackwardGemm("Fused FP16 attention backward", attentionQkvBackwardFp16Accumulate(
+                    ws.getDQHalf().devicePointer(), ws.getDKHalf().devicePointer(), ws.getDVHalf().devicePointer(),
+                    cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.X_NORM1),
+                    wq.devicePointer(), wk.devicePointer(), wv.devicePointer(), ws.getGradX().devicePointer(),
+                    dwq.buffer().devicePointer(), dwk.buffer().devicePointer(), dwv.buffer().devicePointer(),
+                    batch, seqLen, numHeads, dwq.beta(), dwk.beta(), dwv.beta(),
+                    cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.ATTN_CONCAT),
+                    ws.getGradOutFlat().devicePointer(), dwo.buffer().devicePointer(), dwo.beta()));
+        } catch (RuntimeException | Error failure) {
+            GpuPendingGradients.discardDirtyPending();
+            throw failure;
+        }
+    }
+
+    private static void projectAttentionGradients(
+            GpuAttentionBackwardWorkspace ws, BlockActivationCacheDevice cache,
+            GpuFloatBuffer wq, GpuFloatBuffer wk, GpuFloatBuffer wv, int numHeads, int dHead) {
+        int batch = cache.batch();
+        int seqLen = cache.seqLen();
+        int rows = batch * seqLen;
+        int dModel = cache.dModel();
+        int plane = rows * dModel;
+        ws.getQHeads().clear();
+        ws.getKHeads().clear();
+        TensorOpsGPU.applyRoPEBackwardGpuDevice(
+                ws.getGradQh(), ws.getQHeads(), batch, numHeads, seqLen, dHead);
+        TensorOpsGPU.applyRoPEBackwardGpuDevice(
+                ws.getGradKh(), ws.getKHeads(), batch, numHeads, seqLen, dHead);
+
+        TensorOpsGPU.concatHeadsGpuDevice(ws.getQHeads(), ws.getDQ(), batch, numHeads, seqLen, dHead);
+        TensorOpsGPU.concatHeadsGpuDevice(ws.getKHeads(), ws.getDK(), batch, numHeads, seqLen, dHead);
+        TensorOpsGPU.concatHeadsGpuDevice(ws.getGradVh(), ws.getDV(), batch, numHeads, seqLen, dHead);
+
+        TensorOpsGPU.matmulGpuDeviceEx(
+                ws.getDQ(),
+                wq,
+                ws.getGradX(),
+                rows,
+                dModel,
+                dModel,
+                false,
+                true);
+        TensorOpsGPU.matmulGpuDeviceEx(
+                ws.getDK(),
+                wk,
+                ws.getGradX(),
+                rows,
+                dModel,
+                dModel,
+                false,
+                true,
+                1f);
+        TensorOpsGPU.matmulGpuDeviceEx(
+                ws.getDV(),
+                wv,
+                ws.getGradX(),
+                rows,
+                dModel,
+                dModel,
+                false,
+                true,
+                1f);
+
+        if (ahPathEnabled(cache)) {
+            long xNorm1Ah = cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.X_NORM1);
+            TensorOpsGPU.matmulGpuDeviceExAh(xNorm1Ah, ws.getDQ(), ws.getGradWq(), dModel, rows, dModel, true, false);
+            TensorOpsGPU.matmulGpuDeviceExAh(xNorm1Ah, ws.getDK(), ws.getGradWk(), dModel, rows, dModel, true, false);
+            TensorOpsGPU.matmulGpuDeviceExAh(xNorm1Ah, ws.getDV(), ws.getGradWv(), dModel, rows, dModel, true, false);
+        } else {
+            cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.X_NORM1, ws.getXFlat(), plane);
+            TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDQ(), ws.getGradWq(), dModel, rows, dModel, true, false);
+            TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDK(), ws.getGradWk(), dModel, rows, dModel, true, false);
+            TensorOpsGPU.matmulGpuDeviceEx(ws.getXFlat(), ws.getDV(), ws.getGradWv(), dModel, rows, dModel, true, false);
         }
     }
 
@@ -1415,7 +1654,7 @@ public final class TransformerBackward {
         GpuFloatBuffer dGradXRes1 = outer.getDGradXRes1();
         GpuFloatBuffer dGradNorm1Path = outer.getDGradNorm1Path();
         GpuFloatBuffer dNorm1 = outer.getDNorm1();
-        GpuFloatBuffer xInScratch = outer.getXInScratch();
+        boolean rmsNormHalf = rmsNormHalfBackwardEnabled(cache);
         GpuFloatBuffer norm1GammaTmp = attnResident == null ? outer.norm1GammaStaging() : null;
 
         fusedFfnNormResidualBackwardGpuDevice(
@@ -1450,7 +1689,6 @@ public final class TransformerBackward {
         if (norm1GammaTmp != null) {
             norm1GammaTmp.copyFrom(norm1.internalBuffer(), 0, dModel);
         }
-        cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.X_IN, xInScratch, flat);
         if (DebugGpuTrain.isEnabled()) {
             TensorOpsGPU.synchronizeStream();
             float[] tgx = new float[2];
@@ -1460,19 +1698,26 @@ public final class TransformerBackward {
             agentLogB39372RmsTargets(
                     tgx[0], tgx.length > 1 ? tgx[1] : 0f, tn1[0], tn1.length > 1 ? tn1[1] : 0f, rows, dModel);
         }
-        // rms_norm_bwd uses += on gX; ping-pong / malloc content must be zero.
-        dGradXIn.clear();
         dNorm1.clear();
-        TensorOpsGPU.rmsNormBackwardGpuDevice(
-                dGradNorm1Path,
-                xInScratch,
-                norm1Gamma,
-                TensorOpsGPU.rmsNormEps(),
-                dGradXIn,
-                dNorm1,
-                rows,
-                dModel);
-        TensorOpsGPU.accumulateAddGpuDevice(dGradXIn, dGradXRes1, flat);
+        if (rmsNormHalf) {
+            runRmsNormBackwardHalf(dGradNorm1Path, cache.halfSlotDevicePointer(BlockActivationCacheDevice.SlotId.X_IN),
+                    norm1Gamma, dGradXIn, dNorm1, dGradXRes1, rows, dModel, true);
+        } else {
+            GpuFloatBuffer xInScratch = outer.getXInScratch();
+            cache.copySlotToDeviceFloat(BlockActivationCacheDevice.SlotId.X_IN, xInScratch, flat);
+            // rms_norm_bwd uses += on gX; ping-pong / malloc content must be zero.
+            dGradXIn.clear();
+            TensorOpsGPU.rmsNormBackwardGpuDevice(
+                    dGradNorm1Path,
+                    xInScratch,
+                    norm1Gamma,
+                    TensorOpsGPU.rmsNormEps(),
+                    dGradXIn,
+                    dNorm1,
+                    rows,
+                    dModel);
+            TensorOpsGPU.accumulateAddGpuDevice(dGradXIn, dGradXRes1, flat);
+        }
         GpuPendingGradients.accumulate(gradNorm1, dNorm1, dModel);
     }
 

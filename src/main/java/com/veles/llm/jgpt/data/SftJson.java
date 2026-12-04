@@ -6,12 +6,23 @@ import java.util.List;
 import java.util.Map;
 
 /** Минимальный JSON (object/array/string/number/bool/null) для JSONL SFT, без внешних библиотек. */
-final class SftJson {
+public final class SftJson {
 
     private SftJson() {}
 
     static Object parse(String raw) {
         return new Parser(raw).parseValue();
+    }
+
+    /** Parse one complete JSON document. Numbers retain their lexical representation. */
+    public static Object parseDocument(String raw) {
+        var parser = new Parser(raw);
+        Object value = parser.parseValue();
+        parser.skipWs();
+        if (parser.i != raw.length()) {
+            throw new IllegalArgumentException("Trailing JSON data at " + parser.i);
+        }
+        return value;
     }
 
     @SuppressWarnings("unchecked")

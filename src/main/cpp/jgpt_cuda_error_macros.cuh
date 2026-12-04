@@ -1,5 +1,7 @@
 #pragma once
 
+#include "jgpt_rust_kernel_launch.cuh"
+
 #include <cstdio>
 #include <cuda_runtime.h>
 
@@ -28,7 +30,7 @@
 /** Проверка kernel-launch (cudaGetLastError). */
 #define JGPT_KERNEL_LAUNCH_CHECK() \
     do { \
-        cudaError_t err = cudaGetLastError(); \
+        cudaError_t err = jgpt_cuda_last_error(); \
         if (err != cudaSuccess) { \
             fprintf(stderr, "Kernel launch error %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(err)); \
             return; \
@@ -38,7 +40,7 @@
 /** Как {@code JGPT_KERNEL_LAUNCH_CHECK}, но с возвратом значения. */
 #define JGPT_KERNEL_LAUNCH_CHECK_RV(rv) \
     do { \
-        cudaError_t err = cudaGetLastError(); \
+        cudaError_t err = jgpt_cuda_last_error(); \
         if (err != cudaSuccess) { \
             fprintf(stderr, "Kernel launch error %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(err)); \
             return (rv); \

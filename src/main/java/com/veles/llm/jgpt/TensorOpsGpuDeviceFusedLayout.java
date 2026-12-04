@@ -31,18 +31,14 @@ final class TensorOpsGpuDeviceFusedLayout {
         }
         TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(w, "w"), wNeed, "w");
         TensorOpsGpuBufferChecks.requireMinFloats(TensorOpsGpuBufferChecks.requireGpu(logits, "logits"), logitsNeed, "logits");
-        long dNormOut = normOut != null ? normOut.devicePointer() : 0L;
-        TensorOpsGPU.rmsNormMatmulLmHeadGPUDevice(
-                x.devicePointer(),
-                gamma.devicePointer(),
-                eps,
-                dNormOut,
-                w.devicePointer(),
-                logits.devicePointer(),
-                rows,
-                dModel,
-                vocab,
-                fp16Rms);
+        if (normOut == null) {
+            TensorOpsGPU.rmsNormMatmulLmHeadGPUDevice(x.devicePointer(), gamma.devicePointer(), eps, 0L,
+                    w.devicePointer(), logits.devicePointer(), rows, dModel, vocab, fp16Rms);
+        } else if (!TensorOpsGPU.rmsNormMatmulLmHeadWithNormGPUDevice(
+                x.devicePointer(), gamma.devicePointer(), eps, normOut.devicePointer(),
+                w.devicePointer(), logits.devicePointer(), rows, dModel, vocab)) {
+            throw new IllegalStateException("Fused LM head with normalized activations failed");
+        }
     }
 
     static void rmsNormMatmulFfnW1W3GpuDevice(

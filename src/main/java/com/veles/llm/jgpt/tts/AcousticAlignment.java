@@ -6,6 +6,7 @@ import java.util.Arrays;
 final class AcousticAlignment {
     private static final int CEPSTRA = 14;
     private static final int MEL_BINS = 80;
+    private static final double LEVEL_WEIGHT = 4.0;
     private static final double[][] DCT = cosineBasis();
 
     private AcousticAlignment() {
@@ -83,7 +84,7 @@ final class AcousticAlignment {
 
     private static double[][] features(float[][] mel) {
         int frames = mel.length;
-        double[][] result = new double[frames][2 * CEPSTRA];
+        double[][] result = new double[frames][2 * CEPSTRA + 2];
         for (int k = 0; k < CEPSTRA; k++) {
             double mean = 0;
             for (int t = 0; t < frames; t++) {
@@ -105,6 +106,21 @@ final class AcousticAlignment {
                 int right = Math.min(frames - 1, t + 1);
                 result[t][CEPSTRA + k] = .5 * (result[right][k] - result[left][k]) / (right - left);
             }
+        }
+        // A uniform change in log-mel level vanishes from the nonzero DCT bins.
+        double[] level = new double[frames];
+        for (int t = 0; t < frames; t++) {
+            for (float bin : mel[t]) level[t] += bin / MEL_BINS;
+        }
+        double center = Arrays.stream(level).average().orElseThrow();
+        double scale = Math.max(.15, Math.sqrt(Arrays.stream(level)
+                .map(v -> (v - center) * (v - center)).average().orElseThrow()));
+        for (int t = 0; t < frames; t++) {
+            int left = Math.max(0, t - 1);
+            int right = Math.min(frames - 1, t + 1);
+            result[t][2 * CEPSTRA] = LEVEL_WEIGHT * (level[t] - center) / scale;
+            result[t][2 * CEPSTRA + 1] = LEVEL_WEIGHT * .5 * (level[right] - level[left])
+                    / ((right - left) * scale);
         }
         return result;
     }

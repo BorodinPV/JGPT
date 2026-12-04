@@ -1,0 +1,14 @@
+[package]
+name = "jgpt-device-kernels"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+libm = { version = "0.2.16", default-features = false }
+
+[profile.release]
+lto = "fat"

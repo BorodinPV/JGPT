@@ -1,12 +1,22 @@
 package com.veles.llm.jgpt.gui;
 
 import java.util.List;
+import java.util.Objects;
 
 import javafx.application.Application;
 import javafx.application.Platform;
+import javafx.geometry.Rectangle2D;
+import javafx.geometry.Pos;
+import javafx.scene.image.Image;
+import javafx.scene.image.ImageView;
+import javafx.scene.layout.HBox;
 import javafx.scene.Scene;
+import javafx.scene.control.Label;
+import javafx.scene.layout.BorderPane;
+import javafx.scene.layout.VBox;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
+import javafx.stage.Screen;
 import javafx.stage.Stage;
 
 /**
@@ -20,6 +30,7 @@ public final class JgptGui extends Application {
     private TrainingTab trainingTab;
     private LogTab logTab;
     private ChatEngine chatEngine;
+    private ChatTab chatTab;
     private SpeechTab speechTab;
 
     public static void main(String[] args) {
@@ -38,7 +49,7 @@ public final class JgptGui extends Application {
         TrainRun initialLog = runs.stream().filter(r -> r.name().equals("28L-wide-sft")).findFirst()
                 .orElse(runs.isEmpty() ? null : runs.get(0));
         logTab = new LogTab(runs, initialLog);
-        ChatTab chatTab = new ChatTab(paths, catalog, chatEngine);
+        chatTab = new ChatTab(paths, catalog, chatEngine);
         speechTab = new SpeechTab(paths);
         TabPane tabs = new TabPane();
         CheckpointsTab ckptTab = new CheckpointsTab(paths, catalog, entry -> {
@@ -74,13 +85,43 @@ public final class JgptGui extends Application {
         }
         logTab.setActive("Лог".equals(tabs.getSelectionModel().getSelectedItem().getText()));
 
-        Scene scene = new Scene(tabs, 1380, 860);
+        // JavaFX screen bounds are logical coordinates: HiDPI scaling is already applied.
+        // Visual bounds exclude desktop panels/taskbars; do not scale them a second time.
+        Rectangle2D bounds = Screen.getPrimary().getVisualBounds();
+        double width = Math.min(1380, bounds.getWidth());
+        double height = Math.min(860, bounds.getHeight());
+        Label heading = new Label("JGPT / Training Analytics");
+        heading.getStyleClass().add("dashboard-title");
+        Label subtitle = new Label("Обучение · валидация · чекпоинты · чат · синтез речи");
+        subtitle.getStyleClass().add("dashboard-subtitle");
+        VBox headerText = new VBox(4, heading, subtitle);
+        ImageView logo = new ImageView(appIcon(128));
+        logo.setFitWidth(52);
+        logo.setFitHeight(52);
+        logo.setPreserveRatio(true);
+        HBox header = new HBox(14, logo, headerText);
+        header.setAlignment(Pos.CENTER_LEFT);
+        header.getStyleClass().add("dashboard-header");
+        BorderPane shell = new BorderPane(tabs);
+        shell.setTop(header);
+        Scene scene = new Scene(shell);
         Theme.apply(scene);
         stage.setTitle("JGPT — " + paths.root());
         stage.setScene(scene);
-        stage.setMinWidth(1000);
-        stage.setMinHeight(640);
+        stage.getIcons().addAll(appIcon(32), appIcon(64), appIcon(128), appIcon(256));
+        stage.setMinWidth(Math.min(1000, bounds.getWidth()));
+        stage.setMinHeight(Math.min(640, bounds.getHeight()));
+        stage.setWidth(width);
+        stage.setHeight(height);
+        stage.setX(bounds.getMinX() + (bounds.getWidth() - width) / 2);
+        stage.setY(bounds.getMinY() + (bounds.getHeight() - height) / 2);
+        stage.setMaximized(true);
         stage.show();
+    }
+
+    private static Image appIcon(int size) {
+        String resource = "icons/jgpt-" + size + ".png";
+        return new Image(Objects.requireNonNull(JgptGui.class.getResource(resource), resource).toExternalForm());
     }
 
     private static Tab tab(String title, javafx.scene.Node content) {
@@ -96,6 +137,9 @@ public final class JgptGui extends Application {
         }
         if (logTab != null) {
             logTab.shutdown();
+        }
+        if (chatTab != null) {
+            chatTab.shutdown();
         }
         if (speechTab != null) {
             speechTab.shutdown();

@@ -45,24 +45,24 @@ __global__ void relu_kernel(const float* __restrict__ a, float* __restrict__ b, 
 static void launch_vec_add(const float* d_a, const float* d_b, float* d_c, int n) {
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    vec_add_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_a, d_b, d_c, n);
-    cudaError_t err = cudaGetLastError();
+    JGPT_LAUNCH_RUST(vec_add_kernel, blocks, threads, 0, kTensorCudaStream, d_a, d_b, d_c, n);
+    cudaError_t err = jgpt_cuda_last_error();
     if (err != cudaSuccess) fprintf(stderr, "launch_vec_add error: %s\n", cudaGetErrorString(err));
 }
 
 static void launch_vec_sub(const float* d_a, const float* d_b, float* d_c, int n) {
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    vec_sub_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_a, d_b, d_c, n);
-    cudaError_t err = cudaGetLastError();
+    JGPT_LAUNCH_RUST(vec_sub_kernel, blocks, threads, 0, kTensorCudaStream, d_a, d_b, d_c, n);
+    cudaError_t err = jgpt_cuda_last_error();
     if (err != cudaSuccess) fprintf(stderr, "launch_vec_sub error: %s\n", cudaGetErrorString(err));
 }
 
 static void launch_relu(const float* d_a, float* d_b, int n) {
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    relu_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_a, d_b, n);
-    cudaError_t err = cudaGetLastError();
+    JGPT_LAUNCH_RUST(relu_kernel, blocks, threads, 0, kTensorCudaStream, d_a, d_b, n);
+    cudaError_t err = jgpt_cuda_last_error();
     if (err != cudaSuccess) fprintf(stderr, "launch_relu error: %s\n", cudaGetErrorString(err));
 }
 
@@ -79,8 +79,8 @@ static void launch_float_to_half(const float* d_src, __half* d_dst, int n) {
     if (n <= 0) return;
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    float_to_half_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_src, d_dst, n);
-    cudaError_t err = cudaGetLastError();
+    JGPT_LAUNCH_RUST(float_to_half_kernel, blocks, threads, 0, kTensorCudaStream, d_src, d_dst, n);
+    cudaError_t err = jgpt_cuda_last_error();
     if (err != cudaSuccess) fprintf(stderr, "launch_float_to_half error: %s\n", cudaGetErrorString(err));
 }
 
@@ -107,8 +107,8 @@ static void launch_half_to_float(const __half* d_src, float* d_dst, int n) {
     if (n <= 0) return;
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    half_to_float_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_src, d_dst, n);
-    cudaError_t err = cudaGetLastError();
+    JGPT_LAUNCH_RUST(half_to_float_kernel, blocks, threads, 0, kTensorCudaStream, d_src, d_dst, n);
+    cudaError_t err = jgpt_cuda_last_error();
     if (err != cudaSuccess) fprintf(stderr, "launch_half_to_float error: %s\n", cudaGetErrorString(err));
 }
 
@@ -135,8 +135,8 @@ static void launch_bias_relu_inplace(float* d_C, const float* d_bias, int M, int
     const int total = static_cast<int>(static_cast<long long>(M) * static_cast<long long>(N));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
-    bias_relu_inplace_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_C, d_bias, M, N);
-    cudaError_t err = cudaGetLastError();
+    JGPT_LAUNCH_RUST(bias_relu_inplace_kernel, blocks, threads, 0, kTensorCudaStream, d_C, d_bias, M, N);
+    cudaError_t err = jgpt_cuda_last_error();
     if (err != cudaSuccess) fprintf(stderr, "launch_bias_relu_inplace error: %s\n", cudaGetErrorString(err));
 }
 
@@ -162,8 +162,8 @@ static void launch_bias_add_inplace(float* d_C, const float* d_bias, int M, int 
     const int total = static_cast<int>(static_cast<long long>(M) * static_cast<long long>(N));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (total + threads - 1) / threads;
-    bias_add_inplace_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_C, d_bias, M, N);
-    cudaError_t err = cudaGetLastError();
+    JGPT_LAUNCH_RUST(bias_add_inplace_kernel, blocks, threads, 0, kTensorCudaStream, d_C, d_bias, M, N);
+    cudaError_t err = jgpt_cuda_last_error();
     if (err != cudaSuccess) fprintf(stderr, "launch_bias_add_inplace error: %s\n", cudaGetErrorString(err));
 }
 
@@ -183,8 +183,8 @@ __global__ void sum_columns_kernel(const float* __restrict__ src, float* __restr
 static void launch_sum_columns(const float* d_src, float* d_dst, int M, int N, float beta) {
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (N + threads - 1) / threads;
-    sum_columns_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_src, d_dst, M, N, beta);
-    cudaError_t err = cudaGetLastError();
+    JGPT_LAUNCH_RUST(sum_columns_kernel, blocks, threads, 0, kTensorCudaStream, d_src, d_dst, M, N, beta);
+    cudaError_t err = jgpt_cuda_last_error();
     if (err != cudaSuccess) fprintf(stderr, "launch_sum_columns error: %s\n", cudaGetErrorString(err));
 }
 

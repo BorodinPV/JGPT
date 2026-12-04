@@ -45,8 +45,7 @@ final class GptLmHeadGpu {
      * Предпочитает fused JNI при {@link #fusedLmHeadFromEnv()}; при {@link Throwable} — один раз в лог и откат на
      * раздельный путь.
      *
-     * <p>Fused path: normScratch=null → dNormOut=0 → один fused kernel без промежуточного буфера.
-     * Split path: normScratch != null → RMSNorm + cuBLAS GEMM (обратная совместимость).
+     * <p>Оба пути записывают нормализованные активации в {@code normScratch} для backward.
      */
     static void applyFusedPreferredThenSplit(
             GpuFloatBuffer xBeforeNorm,
@@ -63,19 +62,18 @@ final class GptLmHeadGpu {
             return;
         }
         try {
-            // Fused path: передаём null для normScratch → dNormOut=0 → fused kernel
             TensorOpsGPU.rmsNormMatmulLmHeadGpuDevice(
                     xBeforeNorm,
                     gamma,
                     eps,
-                    null,  // fused path: без промежуточного буфера
+                    normScratch,
                     w,
                     logitsOut,
                     rows,
                     dModel,
                     vocab,
                     TensorOpsGPU.useFp16Matmul());
-        } catch (Exception t) {
+        } catch (RuntimeException | UnsatisfiedLinkError t) {
             if (FUSED_LM_HEAD_FAILURE_LOGGED.compareAndSet(false, true)) {
                 log.warn(
                         "JGPT_FUSED_LM_HEAD: fused LM head недоступен или выбросил исключение; откат на RMSNorm+matmul ({})",

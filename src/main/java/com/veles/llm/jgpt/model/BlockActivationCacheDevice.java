@@ -261,6 +261,25 @@ public final class BlockActivationCacheDevice implements AutoCloseable {
         }
     }
 
+    /** Как {@link #copySlotFromDeviceFloat}, но источник — сырой device-указатель FP32. */
+    public void copySlotFromDevicePointer(SlotId id, long srcDevice, int n) {
+        Objects.requireNonNull(id, "id");
+        if (n <= 0) {
+            return;
+        }
+        if (srcDevice == 0L) {
+            throw new IllegalArgumentException("srcDevice == 0");
+        }
+        if (inputsOnly && id != SlotId.X_IN) {
+            return;
+        }
+        if (storageFp16 && !isAlwaysFloat32(id)) {
+            TensorOpsGPU.convertFloatDeviceToHalfDevice(srcDevice, requireHalf(id).devicePointer(), n);
+        } else {
+            dstFloat(id).copyFromDevicePointer(srcDevice, n);
+        }
+    }
+
     public void copySlotToDeviceFloat(SlotId id, GpuFloatBuffer dst, int n) {
         Objects.requireNonNull(id, "id");
         Objects.requireNonNull(dst, "dst");

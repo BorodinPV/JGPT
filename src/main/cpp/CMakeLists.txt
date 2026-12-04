@@ -106,7 +106,15 @@ else()
     endif()
 endif()
 
+option(JGPT_ENABLE_RUST_KERNELS "Allow a Rust CUDA cubin to override migrated JNI kernels" OFF)
+set(JGPT_CUDA_OUTPUT_DIR "${PROJECT_ROOT}/build" CACHE PATH "Native CUDA library output directory")
 set(JGPT_EXTRA_SRCS jgpt_cuda_extra.cu jgpt_cudnn_convert.cu jgpt_cudnn_sdpa.cpp)
+if(JGPT_ENABLE_RUST_KERNELS)
+    if(CUDAToolkit_VERSION VERSION_LESS 12.6)
+        message(FATAL_ERROR "Rust CUDA kernel loading requires CUDA Toolkit 12.6 or later")
+    endif()
+    list(APPEND JGPT_EXTRA_SRCS jgpt_rust_kernel_launch.cu)
+endif()
 
 # Two .so on Linux (faster incremental rebuilds). One .dll on Windows:
 # extra ↔ main has a circular symbol graph; MSVC cannot link that as two DLLs.
@@ -124,19 +132,22 @@ endif()
 
 foreach (TGT ${JGPT_CUDA_TARGETS})
     set_target_properties(${TGT} PROPERTIES
-        LIBRARY_OUTPUT_DIRECTORY "${PROJECT_ROOT}/build"
-        RUNTIME_OUTPUT_DIRECTORY "${PROJECT_ROOT}/build"
-        ARCHIVE_OUTPUT_DIRECTORY "${PROJECT_ROOT}/build"
-        RUNTIME_OUTPUT_DIRECTORY_DEBUG "${PROJECT_ROOT}/build"
-        RUNTIME_OUTPUT_DIRECTORY_RELEASE "${PROJECT_ROOT}/build"
-        RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${PROJECT_ROOT}/build"
-        RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL "${PROJECT_ROOT}/build"
-        LIBRARY_OUTPUT_DIRECTORY_DEBUG "${PROJECT_ROOT}/build"
-        LIBRARY_OUTPUT_DIRECTORY_RELEASE "${PROJECT_ROOT}/build"
-        ARCHIVE_OUTPUT_DIRECTORY_DEBUG "${PROJECT_ROOT}/build"
-        ARCHIVE_OUTPUT_DIRECTORY_RELEASE "${PROJECT_ROOT}/build"
+        LIBRARY_OUTPUT_DIRECTORY "${JGPT_CUDA_OUTPUT_DIR}"
+        RUNTIME_OUTPUT_DIRECTORY "${JGPT_CUDA_OUTPUT_DIR}"
+        ARCHIVE_OUTPUT_DIRECTORY "${JGPT_CUDA_OUTPUT_DIR}"
+        RUNTIME_OUTPUT_DIRECTORY_DEBUG "${JGPT_CUDA_OUTPUT_DIR}"
+        RUNTIME_OUTPUT_DIRECTORY_RELEASE "${JGPT_CUDA_OUTPUT_DIR}"
+        RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${JGPT_CUDA_OUTPUT_DIR}"
+        RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL "${JGPT_CUDA_OUTPUT_DIR}"
+        LIBRARY_OUTPUT_DIRECTORY_DEBUG "${JGPT_CUDA_OUTPUT_DIR}"
+        LIBRARY_OUTPUT_DIRECTORY_RELEASE "${JGPT_CUDA_OUTPUT_DIR}"
+        ARCHIVE_OUTPUT_DIRECTORY_DEBUG "${JGPT_CUDA_OUTPUT_DIR}"
+        ARCHIVE_OUTPUT_DIRECTORY_RELEASE "${JGPT_CUDA_OUTPUT_DIR}"
         CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"
     )
+    if(JGPT_ENABLE_RUST_KERNELS)
+        target_compile_definitions(${TGT} PRIVATE JGPT_ENABLE_RUST_KERNELS)
+    endif()
     target_compile_options(${TGT} PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:
             -diag-suppress=550
@@ -202,7 +213,7 @@ if(WIN32 AND CUDAToolkit_BIN_DIR)
         add_custom_command(TARGET jgpt_cuda POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 ${_JGPT_CUDA_RUNTIME_DLLS}
-                "${PROJECT_ROOT}/build"
+                "${JGPT_CUDA_OUTPUT_DIR}"
             COMMENT "Copy CUDA runtime DLLs into ${PROJECT_ROOT}/build"
         )
     endif()
@@ -223,7 +234,7 @@ if(WIN32 AND JGPT_HAS_CUDNN)
         add_custom_command(TARGET jgpt_cuda POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 ${_JGPT_CUDNN_RUNTIME_DLLS}
-                "${PROJECT_ROOT}/build"
+                "${JGPT_CUDA_OUTPUT_DIR}"
             COMMENT "Copy cuDNN DLLs into ${PROJECT_ROOT}/build"
         )
     endif()

@@ -34,12 +34,9 @@ import jdk.incubator.vector.FloatVector;
  * <p>
  * <b>Ключи:</b> {@link IdentityHashMap} — ссылка на тензор параметра, не {@code equals}.
  * <p>
- * {@link TensorOpsGPU#accumulateAddGpuDevice} синхронизирует поток CUDA к возврату в Java.
+ * Contributions and gradient consumers are ordered on the same CUDA stream.
  */
 public final class GpuPendingGradients {
-
-    /** Если буфер больше нужного размера более чем вдвое — пересоздаём, чтобы не держать лишнюю VRAM. */
-    private static final int SHRINK_FACTOR = 2;
 
     private static final class ThreadLocalState {
         final Map<Tensor, Entry> map = new IdentityHashMap<>();
@@ -91,35 +88,47 @@ public final class GpuPendingGradients {
         if (!TensorOpsGPU.isGpuAvailable() || length <= 0) {
             return;
         }
+        Entry e = entryFor(target, length);
+        if (!e.dirty) {
+            e.buffer.clear();
+        }
+        TensorOpsGPU.accumulateAddGpuDevice(e.buffer, deviceDelta, length);
+        e.dirty = true;
+        e.usedLength = length;
+    }
+
+    /** Destination for a GEMM that writes the whole parameter gradient. */
+    public record GemmTarget(GpuFloatBuffer buffer, float beta) {}
+
+    /**
+     * Reserve a contribution on the current CUDA stream. The caller must enqueue writes in reservation order,
+     * including when several contributions address one parameter. If a launch fails, discard the window
+     * before consuming any pending gradients.
+     */
+    public static GemmTarget reserveGemmTarget(Tensor target, int length) {
+        Entry e = entryFor(target, length);
+        float beta = e.dirty ? 1f : 0f;
+        e.dirty = true;
+        e.usedLength = length;
+        return new GemmTarget(e.buffer, beta);
+    }
+
+    private static Entry entryFor(Tensor target, int length) {
         int expected = target.size();
-        if (length != expected) {
+        if (length <= 0 || length != expected) {
             throw new IllegalArgumentException(
-                    "length " + length + " != target.size() " + expected + " (GpuPendingGradients expects full parameter grad)");
+                    "length " + length + " != target.size() " + expected + " (expected full parameter grad)");
         }
         Map<Tensor, Entry> map = tls().map;
         Entry e = map.get(target);
-        if (e != null && e.expectedSize != expected) {
+        if (e == null) {
+            e = new Entry(GpuFloatBuffer.allocate(length), expected);
+            map.put(target, e);
+        } else if (e.expectedSize != expected) {
             throw new IllegalStateException(
                     "cached size " + e.expectedSize + " != target.size() " + expected + " for same Tensor key");
         }
-        long need = length;
-        long cap = e == null ? 0L : e.buffer.numFloats();
-        boolean tooSmall = e == null || cap < need;
-        boolean tooBig = e != null && cap > need * (long) SHRINK_FACTOR;
-        if (tooSmall || tooBig) {
-            if (e != null) {
-                e.buffer.close();
-            }
-            e = new Entry(GpuFloatBuffer.allocate(need), expected);
-            map.put(target, e);
-        }
-        if (!e.dirty) {
-            e.buffer.clear();
-            e.dirty = true;
-            e.usedLength = 0;
-        }
-        TensorOpsGPU.accumulateAddGpuDevice(e.buffer, deviceDelta, length);
-        e.usedLength = length;
+        return e;
     }
 
     /**

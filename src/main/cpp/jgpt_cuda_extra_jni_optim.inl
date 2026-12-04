@@ -31,7 +31,7 @@ static double sum_squares_float_device_chunked_double_acc(cublasHandle_t h, cons
             m = chunk;
         }
         int blocks = (m + threads - 1) / threads;
-        float_to_double_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(x + off, d_dbl, m);
+        JGPT_LAUNCH_RUST(float_to_double_kernel, blocks, threads, 0, kTensorCudaStream, x + off, d_dbl, m);
         double part = 0.0;
         cublasStatus_t st = cublasDdot(h, m, d_dbl, 1, d_dbl, 1, &part);
         if (st != CUBLAS_STATUS_SUCCESS) {
@@ -106,7 +106,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_scaleInPlaceGPU(
     CUDA_CHECK_X(cudaStreamSynchronize(kTensorCudaStream));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    scale_inplace_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_src, n, scalar);
+    JGPT_LAUNCH_RUST(scale_inplace_kernel, blocks, threads, 0, kTensorCudaStream, d_src, n, scalar);
     JniFloatArrayScope src_out(env, h_src, 0);
     if (!src_out) {
         cudaFree(d_src);
@@ -148,7 +148,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_adamWStepGPU(
     CUDA_CHECK_X(cudaStreamSynchronize(kTensorCudaStream));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    adamw_step_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(
+    JGPT_LAUNCH_RUST(adamw_step_kernel, blocks, threads, 0, kTensorCudaStream,
         d_param, d_grad, d_m, d_v, learningRate, beta1, beta2, epsilon, weightDecay, invBias1, invBias2, n);
     JniFloatArrayScope param_out(env, h_param, 0);
     JniFloatArrayScope m_out(env, h_m, 0);
@@ -212,9 +212,9 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_adamWStepGPUDevice(
     float* pV = reinterpret_cast<float*>(static_cast<uintptr_t>(dV));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    adamw_step_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(
+    JGPT_LAUNCH_RUST(adamw_step_kernel, blocks, threads, 0, kTensorCudaStream,
         pParam, pGrad, pM, pV, learningRate, beta1, beta2, epsilon, weightDecay, invBias1, invBias2, n);
-    cudaError_t err = cudaGetLastError();
+    cudaError_t err = jgpt_cuda_last_error();
     if (err != cudaSuccess) {
         fprintf(stderr, "adamWStepGPUDevice: %s\n", cudaGetErrorString(err));
     }
@@ -329,7 +329,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_adamWStepGPUDeviceFu
 
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (int) num_segments;
-    adamw_step_kernel_segments<<<blocks, threads, 0, kTensorCudaStream>>>(
+    JGPT_LAUNCH_RUST(adamw_step_kernel_segments, blocks, threads, 0, kTensorCudaStream,
         d_pp,
         d_gp,
         d_mp,
@@ -343,7 +343,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_adamWStepGPUDeviceFu
         weightDecay,
         invBias1,
         invBias2);
-    cudaError_t err = cudaGetLastError();
+    cudaError_t err = jgpt_cuda_last_error();
     if (err != cudaSuccess) {
         fprintf(stderr, "adamWStepGPUDeviceFused: %s\n", cudaGetErrorString(err));
     }
@@ -445,7 +445,8 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_layerNormBackwardGPU
 
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (outer + threads - 1) / threads;
-    layer_norm_bwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_go, d_x, d_g, eps, d_gx, d_gg, d_gb, outer, lastDim);
+    JGPT_LAUNCH_RUST(layer_norm_bwd_kernel, blocks, threads, 0, kTensorCudaStream,
+        d_go, d_x, d_g, eps, d_gx, d_gg, d_gb, outer, lastDim);
     CUDA_KERNEL_CHECK();
     JniFloatArrayScope gx_out(env, h_gX, 0);
     JniFloatArrayScope gg_out(env, h_gGamma, 0);
@@ -582,7 +583,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_swigluActGPUDevice(
     float* hAct = reinterpret_cast<float*>(static_cast<uintptr_t>(dHAct));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    swiglu_act_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(h1, gate, hAct, n);
+    JGPT_LAUNCH_RUST(swiglu_act_kernel, blocks, threads, 0, kTensorCudaStream, h1, gate, hAct, n);
     JGPT_KERNEL_LAUNCH_CHECK();
 }
 
@@ -600,7 +601,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_swigluBackwardGPUDev
     float* dGate = reinterpret_cast<float*>(static_cast<uintptr_t>(dDGate));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    swiglu_bwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(dHactP, h1, gate, dH1, dGate, n);
+    JGPT_LAUNCH_RUST(swiglu_bwd_kernel, blocks, threads, 0, kTensorCudaStream, dHactP, h1, gate, dH1, dGate, n);
     JGPT_KERNEL_LAUNCH_CHECK();
 }
 
@@ -642,7 +643,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_multiplyBackwardGPU(
 
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    multiply_bwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_go, d_a, d_b, d_ga, d_gb, n);
+    JGPT_LAUNCH_RUST(multiply_bwd_kernel, blocks, threads, 0, kTensorCudaStream, d_go, d_a, d_b, d_ga, d_gb, n);
     JniFloatArrayScope ga_out(env, h_gA, 0);
     JniFloatArrayScope gb_out(env, h_gB, 0);
     if (!ga_out || !gb_out) {
@@ -678,7 +679,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_multiplyBackwardGPUD
     float* gb = reinterpret_cast<float*>(static_cast<uintptr_t>(dGB));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    multiply_bwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(go, a, b, ga, gb, n);
+    JGPT_LAUNCH_RUST(multiply_bwd_kernel, blocks, threads, 0, kTensorCudaStream, go, a, b, ga, gb, n);
 }
 
 JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_geluBackwardGPU(
@@ -708,7 +709,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_geluBackwardGPU(
     CUDA_CHECK_X(cudaStreamSynchronize(kTensorCudaStream));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    gelu_bwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_go, d_in, d_gi, n);
+    JGPT_LAUNCH_RUST(gelu_bwd_kernel, blocks, threads, 0, kTensorCudaStream, d_go, d_in, d_gi, n);
     JniFloatArrayScope gi_out(env, h_gIn, 0);
     if (!gi_out) {
         cudaFree(d_go);
@@ -750,7 +751,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_sigmoidBackwardGPU(
     CUDA_CHECK_X(cudaStreamSynchronize(kTensorCudaStream));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    sigmoid_bwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_go, d_in, d_gi, n);
+    JGPT_LAUNCH_RUST(sigmoid_bwd_kernel, blocks, threads, 0, kTensorCudaStream, d_go, d_in, d_gi, n);
     JniFloatArrayScope gi_out(env, h_gIn, 0);
     if (!gi_out) {
         cudaFree(d_go);
@@ -777,7 +778,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_sigmoidBackwardGPUDe
     float* gi = reinterpret_cast<float*>(static_cast<uintptr_t>(dGIn));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    sigmoid_bwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(go, inp, gi, n);
+    JGPT_LAUNCH_RUST(sigmoid_bwd_kernel, blocks, threads, 0, kTensorCudaStream, go, inp, gi, n);
 }
 
 JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_reluBackwardGPU(
@@ -807,7 +808,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_reluBackwardGPU(
     CUDA_CHECK_X(cudaStreamSynchronize(kTensorCudaStream));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    relu_bwd_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_go, d_in, d_gi, n);
+    JGPT_LAUNCH_RUST(relu_bwd_kernel, blocks, threads, 0, kTensorCudaStream, d_go, d_in, d_gi, n);
     JniFloatArrayScope gi_out(env, h_gIn, 0);
     if (!gi_out) {
         cudaFree(d_go);
@@ -845,7 +846,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_accumulateAddGPU(
     CUDA_CHECK_X(cudaStreamSynchronize(kTensorCudaStream));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    accumulate_add_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_a, d_d, n);
+    JGPT_LAUNCH_RUST(accumulate_add_kernel, blocks, threads, 0, kTensorCudaStream, d_a, d_d, n);
     JniFloatArrayScope a_out(env, h_acc, 0);
     if (!a_out) {
         cudaFree(d_a);
@@ -881,7 +882,7 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_accumulateScaledAddG
     CUDA_CHECK_X(cudaStreamSynchronize(kTensorCudaStream));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    accumulate_scaled_add_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(d_a, d_d, scale, n);
+    JGPT_LAUNCH_RUST(accumulate_scaled_add_kernel, blocks, threads, 0, kTensorCudaStream, d_a, d_d, scale, n);
     JniFloatArrayScope a_out(env, h_acc, 0);
     if (!a_out) {
         cudaFree(d_a);
@@ -905,5 +906,5 @@ JNIEXPORT void JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_accumulateAddGPUDevi
     float* delta = reinterpret_cast<float*>(static_cast<uintptr_t>(dDelta));
     int threads = jgpt_cuda_get_optimal_block_size();
     int blocks = (n + threads - 1) / threads;
-    accumulate_add_kernel<<<blocks, threads, 0, kTensorCudaStream>>>(acc, delta, n);
+    JGPT_LAUNCH_RUST(accumulate_add_kernel, blocks, threads, 0, kTensorCudaStream, acc, delta, n);
 }

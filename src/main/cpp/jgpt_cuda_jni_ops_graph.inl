@@ -198,6 +198,17 @@ JNIEXPORT jboolean JNICALL Java_com_veles_llm_jgpt_TensorOpsGPU_cudaStreamBeginC
         }
     }
 #endif
+#if defined(JGPT_ENABLE_RUST_KERNELS)
+    if (jgpt_rust_kernels_enabled()) {
+        const auto status = jgpt_rust_kernels_prewarm();
+        if (status != CUDA_SUCCESS) {
+            const char* message = nullptr;
+            cuGetErrorString(status, &message);
+            fprintf(stderr, "Rust CUDA graph prewarm: %s (%d)\n", message ? message : "driver error", status);
+            return JNI_FALSE;
+        }
+    }
+#endif
     jgpt_decoder_graph_mem_probe_log("preBeginCapture");
     cudaError_t e = cudaStreamBeginCapture(kTensorCudaStream, cudaStreamCaptureModeGlobal);
     if (e != cudaSuccess) {

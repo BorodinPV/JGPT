@@ -45,6 +45,63 @@ class FlashAttnFp16ParityTest {
     }
 
     @Test
+    void customFlashForwardAndBackwardCanReplayFromCudaGraph() {
+        Assumptions.assumeTrue(TensorOpsGPU.isGpuAvailable() && !TensorOpsGPU.cudnnSdpaAvailable(),
+                "Custom FlashAttention (set JGPT_CUDNN_SDPA=0)");
+        int s = 129;
+        int n = s * DH;
+        float scale = 1f / (float) Math.sqrt(DH);
+        try (GpuFloatBuffer q = GpuFloatBuffer.allocate(n);
+                GpuFloatBuffer k = GpuFloatBuffer.allocate(n);
+                GpuFloatBuffer v = GpuFloatBuffer.allocate(n);
+                GpuFloatBuffer output = GpuFloatBuffer.allocate(n);
+                GpuFloatBuffer lse = GpuFloatBuffer.allocate(s);
+                GpuFloatBuffer dOutput = GpuFloatBuffer.allocate(n);
+                GpuFloatBuffer dq = GpuFloatBuffer.allocate(n);
+                GpuFloatBuffer dk = GpuFloatBuffer.allocate(n);
+                GpuFloatBuffer dv = GpuFloatBuffer.allocate(n)) {
+            q.copyFrom(randn(n, 0xC1), 0, n);
+            k.copyFrom(randn(n, 0xC2), 0, n);
+            v.copyFrom(randn(n, 0xC3), 0, n);
+            dOutput.copyFrom(randn(n, 0xC4), 0, n);
+            Runnable flash = () -> {
+                TensorOpsGPU.flashAttentionForwardGpuDeviceResident(q, k, v, output, lse, 1, s, DH, scale, 1);
+                TensorOpsGPU.flashAttentionBackwardGpuDeviceResident(
+                        q, k, v, output, dOutput, lse, dq, dk, dv, 1, s, DH, scale, 1);
+            };
+            flash.run(); // Preallocate the backward scratch before capture.
+            GpuFloatBuffer[] buffers = {output, lse, dq, dk, dv};
+            int[] lengths = {n, s, n, n, n};
+            float[][] expected = new float[buffers.length][];
+            for (int i = 0; i < buffers.length; i++) {
+                expected[i] = new float[lengths[i]];
+                buffers[i].copyTo(expected[i], 0, lengths[i]);
+                float[] poison = new float[lengths[i]];
+                java.util.Arrays.fill(poison, Float.NaN);
+                buffers[i].copyFrom(poison, 0, lengths[i]);
+            }
+            long graph = 0;
+            try {
+                assertTrue(TensorOpsGPU.cudaStreamBeginCapture(), "begin FlashAttention graph");
+                flash.run();
+                graph = TensorOpsGPU.cudaStreamEndCaptureAndInstantiate();
+                assertTrue(graph != 0, "instantiate FlashAttention graph");
+                assertTrue(TensorOpsGPU.cudaGraphExecLaunch(graph), "replay FlashAttention graph");
+                for (int i = 0; i < buffers.length; i++) {
+                    float[] actual = new float[lengths[i]];
+                    buffers[i].copyTo(actual, 0, lengths[i]);
+                    assertClose(expected[i], actual, 1e-6f, "captured FlashAttention output " + i);
+                }
+            } finally {
+                TensorOpsGPU.abortCudaStreamCaptureIfActive();
+                if (graph != 0) {
+                    TensorOpsGPU.cudaGraphExecDestroy(graph);
+                }
+            }
+        }
+    }
+
+    @Test
     void backwardMatchesReference_dHead32() {
         Assumptions.assumeTrue(
                 TensorOpsGPU.isGpuAvailable() && TensorOpsGPU.cudnnSdpaAvailable(), "cuDNN SDPA");

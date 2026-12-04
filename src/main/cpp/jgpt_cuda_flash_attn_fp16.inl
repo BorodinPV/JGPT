@@ -14,10 +14,16 @@ static constexpr size_t kFaTcFwdSmemBytes =
         + (size_t) kFaTcBc * kFaDh * sizeof(__half)   /* V */
         + (size_t) kFaTcBr * kFaTcBc * sizeof(float); /* S / P */
 
-static constexpr size_t kFaTcBwdDkdvSmemBytes =
-        (size_t) (2 * kFaTcBc + 2 * kFaTcBr) * kFaDh * sizeof(__half);
-
-static constexpr size_t kFaTcBwdDqSmemBytes = kFaTcBwdDkdvSmemBytes;
+static size_t flash_attn_fp16_bwd_smem_bytes() {
+    constexpr size_t half_tile_bytes = (size_t) kFaTcBr * kFaDh * sizeof(__half);
+#if defined(JGPT_ENABLE_RUST_KERNELS)
+    if (jgpt_rust_kernels_enabled()) {
+        // Q, K, and V remain half. Rust stages dO in FP32.
+        return 3 * half_tile_bytes + (size_t) kFaTcBr * kFaDh * sizeof(float);
+    }
+#endif
+    return 4 * half_tile_bytes;
+}
 
 /** Q @ K^T via Tensor Cores; P @ V in FP32 (N=d_head=16). */
 __global__ void __launch_bounds__(kFaTcThreads)
@@ -465,13 +471,13 @@ static bool flash_attn_fwd_run_tc(
         fprintf(stderr, "flash_attn_fwd_tc: grid overflow BH=%d S=%d tiles=%d\n", BH, S, num_q_tiles);
         return false;
     }
-    cudaError_t sa = flash_kernel_ensure_dyn_smem((const void*) flash_attn_fwd_kernel_tc, kFaTcFwdSmemBytes);
+    cudaError_t sa = JGPT_FLASH_ENSURE_DYN_SMEM(flash_attn_fwd_kernel_tc, kFaTcFwdSmemBytes);
     if (sa != cudaSuccess) {
         fprintf(stderr, "flash_attn_fwd_tc: smem %zu: %s\n", kFaTcFwdSmemBytes, cudaGetErrorString(sa));
         return false;
     }
-    flash_attn_fwd_kernel_tc<<<static_cast<int>(grid_ll), kFaTcThreads, kFaTcFwdSmemBytes, kTensorCudaStream>>>(
-            d_q, d_k, d_v, d_o, d_lse, BH, S, scale);
+    JGPT_LAUNCH_RUST(flash_attn_fwd_kernel_tc, static_cast<int>(grid_ll), kFaTcThreads, kFaTcFwdSmemBytes, kTensorCudaStream,
+        d_q, d_k, d_v, d_o, d_lse, BH, S, scale);
     CUDA_KERNEL_CHECK_RV(false);
     return true;
 }
@@ -490,6 +496,7 @@ static bool flash_attn_bwd_run_fp16(
         int S,
         float scale)
 {
+    const size_t backward_smem = flash_attn_fp16_bwd_smem_bytes();
     const size_t qkv_bytes = (size_t) BH * (size_t) S * (size_t) kFaDh * sizeof(float);
     if (cudaMemsetAsync(d_dq, 0, qkv_bytes, kTensorCudaStream) != cudaSuccess) {
         return false;
@@ -510,8 +517,8 @@ static bool flash_attn_bwd_run_fp16(
     if (d_grid_ll > max_grid_ll_bwd) {
         return false;
     }
-    flash_attn_compute_D_kernel<<<static_cast<int>(d_grid_ll), 64, 0, kTensorCudaStream>>>(
-            d_do, d_o, jgpt_extra::jgpt_extra_tls().flash_attn.d_D, BH, S);
+    JGPT_LAUNCH_RUST(flash_attn_compute_D_kernel, static_cast<int>(d_grid_ll), 64, 0, kTensorCudaStream,
+        d_do, d_o, jgpt_extra::jgpt_extra_tls().flash_attn.d_D, BH, S);
     CUDA_KERNEL_CHECK_RV(false);
 
     const int num_kv_tiles = (S + kFaTcBc - 1) / kFaTcBc;
@@ -520,12 +527,12 @@ static bool flash_attn_bwd_run_fp16(
         return false;
     }
     cudaError_t sb =
-            flash_kernel_ensure_dyn_smem((const void*) flash_attn_bwd_dkdv_kernel_fp16, kFaTcBwdDkdvSmemBytes);
+            JGPT_FLASH_ENSURE_DYN_SMEM(flash_attn_bwd_dkdv_kernel_fp16, backward_smem);
     if (sb != cudaSuccess) {
         return false;
     }
-    flash_attn_bwd_dkdv_kernel_fp16<<<static_cast<int>(grid_dkdv_ll), kFaTcBc, kFaTcBwdDkdvSmemBytes, kTensorCudaStream>>>(
-            d_q,
+    JGPT_LAUNCH_RUST(flash_attn_bwd_dkdv_kernel_fp16, static_cast<int>(grid_dkdv_ll), kFaTcBc, backward_smem, kTensorCudaStream,
+        d_q,
             d_k,
             d_v,
             d_do,
@@ -543,12 +550,12 @@ static bool flash_attn_bwd_run_fp16(
     if (grid_dq_ll <= 0LL || grid_dq_ll > max_grid_ll_bwd) {
         return false;
     }
-    sb = flash_kernel_ensure_dyn_smem((const void*) flash_attn_bwd_dq_kernel_fp16, kFaTcBwdDqSmemBytes);
+    sb = JGPT_FLASH_ENSURE_DYN_SMEM(flash_attn_bwd_dq_kernel_fp16, backward_smem);
     if (sb != cudaSuccess) {
         return false;
     }
-    flash_attn_bwd_dq_kernel_fp16<<<static_cast<int>(grid_dq_ll), kFaTcBr, kFaTcBwdDqSmemBytes, kTensorCudaStream>>>(
-            d_q,
+    JGPT_LAUNCH_RUST(flash_attn_bwd_dq_kernel_fp16, static_cast<int>(grid_dq_ll), kFaTcBr, backward_smem, kTensorCudaStream,
+        d_q,
             d_k,
             d_v,
             d_do,
@@ -569,9 +576,10 @@ static void jgpt_cuda_flash_attn_prewarm_kernels(int bAttn, int seqLen)
     }
     const size_t d_bytes = (size_t) bAttn * (size_t) seqLen * sizeof(float);
     (void) fa_ensure_D(d_bytes);
-    (void) flash_kernel_ensure_dyn_smem((const void*) flash_attn_fwd_kernel, (kFaBr + 2 * kFaBc) * kFaDh * sizeof(float)
+    (void) JGPT_FLASH_ENSURE_DYN_SMEM(flash_attn_fwd_kernel, (kFaBr + 2 * kFaBc) * kFaDh * sizeof(float)
                     + (size_t) kFaBc * kFaBr * sizeof(float));
-    (void) flash_kernel_ensure_dyn_smem((const void*) flash_attn_fwd_kernel_tc, kFaTcFwdSmemBytes);
-    (void) flash_kernel_ensure_dyn_smem((const void*) flash_attn_bwd_dkdv_kernel_fp16, kFaTcBwdDkdvSmemBytes);
-    (void) flash_kernel_ensure_dyn_smem((const void*) flash_attn_bwd_dq_kernel_fp16, kFaTcBwdDqSmemBytes);
+    (void) JGPT_FLASH_ENSURE_DYN_SMEM(flash_attn_fwd_kernel_tc, kFaTcFwdSmemBytes);
+    const size_t backward_smem = flash_attn_fp16_bwd_smem_bytes();
+    (void) JGPT_FLASH_ENSURE_DYN_SMEM(flash_attn_bwd_dkdv_kernel_fp16, backward_smem);
+    (void) JGPT_FLASH_ENSURE_DYN_SMEM(flash_attn_bwd_dq_kernel_fp16, backward_smem);
 }

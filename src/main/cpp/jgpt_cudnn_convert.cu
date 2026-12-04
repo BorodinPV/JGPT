@@ -25,7 +25,7 @@ extern "C" void jgpt_extra_f32_to_f16(const float* src, __half* dst, size_t n) {
     while (n > 0) {
         const int chunk = n > (size_t) INT_MAX ? INT_MAX : (int) n;
         const int blocks = (chunk + 255) / 256;
-        jgpt_f32_to_f16_kernel<<<blocks, 256, 0, kTensorCudaStream>>>(src, dst, chunk);
+        JGPT_LAUNCH_RUST(jgpt_f32_to_f16_kernel, blocks, 256, 0, kTensorCudaStream, src, dst, chunk);
         src += chunk;
         dst += chunk;
         n -= (size_t) chunk;
@@ -41,7 +41,7 @@ extern "C" void jgpt_extra_f16_to_f32(const __half* src, float* dst, size_t n) {
     while (n > 0) {
         const int chunk = n > (size_t) INT_MAX ? INT_MAX : (int) n;
         const int blocks = (chunk + 255) / 256;
-        jgpt_f16_to_f32_kernel<<<blocks, 256, 0, kTensorCudaStream>>>(src, dst, chunk);
+        JGPT_LAUNCH_RUST(jgpt_f16_to_f32_kernel, blocks, 256, 0, kTensorCudaStream, src, dst, chunk);
         src += chunk;
         dst += chunk;
         n -= (size_t) chunk;
